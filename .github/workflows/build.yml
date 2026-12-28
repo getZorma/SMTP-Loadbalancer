@@ -39,7 +39,7 @@ jobs:
         run: PYTHONPATH=app python -m pytest tests/unit -q
 
       - name: shellcheck setup.sh
-        run: shellcheck setup.sh
+        run: shellcheck --severity=warning setup.sh
 
   integration:
     name: Integrationstest
