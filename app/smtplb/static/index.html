@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>smtp-relay</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <noscript><p class="noscript">Das Dashboard benötigt JavaScript.</p></noscript>
+
+  <!-- Startzustand, bis /api/me geantwortet hat -->
+  <div id="boot" class="boot" aria-live="polite">
+    <div class="spinner" aria-hidden="true"></div>
+    <span>Verbinde …</span>
+  </div>
+
+  <!-- Anmeldung -->
+  <main id="login-view" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="on" novalidate>
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1>smtp-relay</h1>
+          <p class="muted" id="login-host"></p>
+        </div>
+      </div>
+      <div id="login-nopw" class="notice notice-warn" hidden>
+        <strong>Noch kein Admin-Passwort gesetzt.</strong>
+        <span>Bitte auf dem Server im Installationsverzeichnis <code>./setup.sh passwd</code> ausführen und danach diese Seite neu laden.</span>
+      </div>
+      <label class="field">
+        <span>Benutzername</span>
+        <input id="login-user" name="username" autocomplete="username" required autocapitalize="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span>Passwort</span>
+        <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <button type="submit" class="btn btn-primary btn-block" id="login-submit">Anmelden</button>
+      <p class="login-foot muted" id="login-version"></p>
+    </form>
+  </main>
+
+  <!-- Anwendung -->
+  <div id="app-view" class="shell" hidden>
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div class="brand-text">
+          <strong>smtp-relay</strong>
+          <span class="muted" id="side-host"></span>
+        </div>
+      </div>
+      <nav class="nav" id="nav" aria-label="Bereiche">
+        <a href="#/uebersicht" data-view="uebersicht"><span class="nav-ico" data-icon="grid"></span><span>Übersicht</span><span class="nav-flag" id="nav-flag" hidden></span></a>
+        <a href="#/statistik" data-view="statistik"><span class="nav-ico" data-icon="chart"></span><span>Statistik</span></a>
+        <a href="#/zustellungen" data-view="zustellungen"><span class="nav-ico" data-icon="list"></span><span>Zustellungen</span></a>
+        <a href="#/warteschlange" data-view="warteschlange"><span class="nav-ico" data-icon="inbox"></span><span>Warteschlange</span><span class="nav-count" id="nav-queue" hidden></span></a>
+        <a href="#/einstellungen" data-view="einstellungen"><span class="nav-ico" data-icon="sliders"></span><span>Einstellungen</span></a>
+        <a href="#/protokoll" data-view="protokoll"><span class="nav-ico" data-icon="clock"></span><span>Protokoll</span></a>
+      </nav>
+      <div class="side-foot">
+        <div class="side-user">
+          <span class="muted">Angemeldet als</span>
+          <strong id="side-user"></strong>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="logout">Abmelden</button>
+        <span class="muted side-version" id="side-version"></span>
+      </div>
+    </aside>
+    <main class="main" id="main" tabindex="-1"></main>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

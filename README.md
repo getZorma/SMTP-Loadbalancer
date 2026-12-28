@@ -3,3 +3,473 @@
 # SMTP Loadbalancer
 
 Created in [T3 Code](https://t3.codes).
+
+Ein SMTP-Loadbalancer für mehrere öffentliche Relays (z. B. `smtp-relay-01` bis `-04`), die abwechselnd auf Blacklists landen. Interne Systeme liefern beim Loadbalancer ab. Er verteilt die Mails auf die Hälfte der Relays, hält die übrigen in Reserve und sperrt Relays, die auf einer Blacklist stehen.
+
+Alles steckt in einem Docker-Image: Postfix (Annahme und Weiterleitung), Dovecot (nur für die Anmeldung auf Port 587), Unbound (eigener DNS-Resolver für Blacklist-Abfragen) und ein Python-Dienst mit Web-Dashboard.
+
+## Inhalt
+
+- [Funktionsweise](#funktionsweise)
+- [Voraussetzungen](#voraussetzungen)
+- [Installation](#installation)
+- [setup.sh – Befehle](#setupsh--befehle)
+- [Konfiguration (.env)](#konfiguration-env)
+- [Reverse-Proxy (Caddy) für das Dashboard](#reverse-proxy-caddy-für-das-dashboard)
+- [Clients anbinden](#clients-anbinden)
+- [Dashboard](#dashboard)
+- [Daten und Datenschutz](#daten-und-datenschutz)
+- [Backup und Wiederherstellung](#backup-und-wiederherstellung)
+- [Updates](#updates)
+- [Fehlersuche](#fehlersuche)
+- [Grenzen](#grenzen)
+- [Entwicklung](#entwicklung)
+
+## Funktionsweise
+
+```
+interne Systeme ──25 (IP-Whitelist)──┐
+                                     ├─> Loadbalancer ──> aktive Relays (50 %) ──> Empfänger
+Mail-Clients ──587 (STARTTLS+Login)──┘        └ Standby-Relays (Reserve)
+```
+
+### Zustände eines Relays
+
+| Zustand | Bedeutung |
+|---|---|
+| aktiv | Das Relay bekommt Mails. Die Mails werden zufällig auf die aktiven Relays verteilt. |
+| standby | Das Relay ist erreichbar und nicht gesperrt, bekommt aber keine Mails. Es springt ein, wenn ein aktives Relay ausfällt. |
+| gesperrt | Das Relay ist manuell oder automatisch (Blacklist) gesperrt und bekommt nichts. Eine manuelle Sperre kann ein Ablaufdatum haben. Ausnahme: "aktiv trotz Sperre" (siehe [Die 50-%-Regel](#die-50--regel)). |
+| nicht erreichbar | Der SMTP-Test (Verbindung, Banner `220`, EHLO; 10 Sekunden je Schritt, höchstens 20 Sekunden und 50 Antwortzeilen insgesamt) ist zweimal hintereinander fehlgeschlagen. Nach zwei Erfolgen in Folge ist das Relay wieder erreichbar. Standard: Test alle 30 Sekunden (einstellbar 10 bis 3600 Sekunden). Der Knopf "Jetzt prüfen" in der Übersicht startet sofort einen Test und eine Blacklist-Abfrage und zählt wie ein regulärer Test. Ein neu angelegtes Relay und ein Relay, dessen Hostname oder Port geändert wurde, gilt bis zur ersten Prüfung als nicht erreichbar. Die Prüfung läuft sofort, und ihr erstes Ergebnis entscheidet. Ein Tippfehler im Hostnamen erscheint so nie als "ok". |
+
+### Die 50-%-Regel
+
+- Aktiv sind 50 % aller konfigurierten Relays, aufgerundet, mindestens eines. Bei vier Relays sind das zwei, bei fünf drei.
+- Der Anteil ist im Dashboard einstellbar (1 bis 100 %). Gesperrte Relays zählen mit, es wird also nicht "50 % der freien" aktiviert.
+- Es gibt keine Rotation. Ein aktives Relay bleibt aktiv, bis es gesperrt wird oder ausfällt. Es wird nicht nach Zeit durchgetauscht.
+- Fällt ein aktives Relay aus oder wird gesperrt, rückt ein Standby-Relay nach (in der Reihenfolge der Relay-Liste). Kommt das ausgefallene Relay zurück, wird es Standby und nimmt den Platz nicht zurück.
+- Mail soll nie ohne erreichbares Relay dastehen, solange es eines gibt. Das gilt ständig, nicht nur im Moment einer Sperre. Die Auswahl der aktiven Relays nimmt deshalb der Reihe nach:
+  1. erreichbare, nicht gesperrte Relays,
+  2. wenn es davon keines gibt: erreichbare, *automatisch* (wegen einer Blacklist) gesperrte Relays. Gelistet, aber erreichbar ist besser als gar nicht zustellbar. Die Übersicht zeigt solche Relays mit dem Hinweis "aktiv trotz Sperre – kein anderes Relay erreichbar". Sobald wieder ein nicht gesperrtes Relay erreichbar ist, werden sie abgelöst.
+  3. wenn es auch davon keines gibt: nicht gesperrte Relays, auch wenn sie als "nicht erreichbar" gelten. Postfix versucht es dann weiter. Die Übersicht zeigt das mit "nicht erreichbar, wird aber weiter benutzt".
+- Manuell gesperrte Relays werden nie benutzt. Sind alle Relays manuell gesperrt, nimmt der Loadbalancer weiter Mails an und hält sie in der Warteschlange, bis wieder ein Relay frei ist.
+- Zusätzlich trägt der Loadbalancer in Postfix einen `smtp_fallback_relay` ein: zuerst die erreichbaren Standby-Relays, danach die aktiven. Verbindet sich Postfix nicht mit dem gewählten aktiven Relay, versucht es dieselbe Mail bei den nächsten in dieser Liste. Gesperrte Relays sind nur im Fall 2 dabei.
+- Kommt ein Relay neu in die aktive Auswahl, stößt der Loadbalancer einen Zustellversuch für die Warteschlange an (höchstens einen auf einmal und frühestens 60 Sekunden nach dem letzten).
+
+### Was passiert mit Mails in der Warteschlange, wenn ein Relay gesperrt wird
+
+- Die Sperre schreibt die Postfix-Konfiguration sofort neu und lädt Postfix neu. Neue Zustellversuche gehen nur noch an aktive, nicht gesperrte Relays.
+- Eine Übergabe, die gerade läuft, wird noch beendet.
+- Mails in der Warteschlange, die für das gesperrte Relay vorgesehen waren, gehen beim nächsten Zustellversuch an ein anderes Relay. Die Wiederholungsabstände liegen zwischen 2 und 15 Minuten. Im Dashboard unter "Warteschlange" lässt sich ein Versuch sofort anstoßen.
+- Es geht nichts verloren. Mails, die bis zum Ablauf der Postfix-Standardfrist (5 Tage) nicht zugestellt werden konnten, werden dem Absender als Bounce gemeldet.
+
+### Automatische Sperre durch Blacklists
+
+- Der Loadbalancer fragt regelmäßig (Standard: alle 15 Minuten, einstellbar von 5 Minuten bis 24 Stunden) die öffentliche IP jedes Relays bei DNS-Blacklists ab. Standardlisten: `zen.spamhaus.org` (Spamhaus ZEN), `b.barracudacentral.org`, `bl.spamcop.net`, `psbl.surriel.com`, `bl.mailspike.net`, `dnsbl-1.uceprotect.net` (UCEPROTECT Level 1), `dnsbl.dronebl.org`. Die Liste ist im Dashboard änderbar (Einstellungen, "Blacklist-Zonen").
+- Die Abfragen laufen über den eingebauten Unbound-Resolver, der selbst ab den Root-Servern auflöst. Große öffentliche Resolver (8.8.8.8 u. a.) werden von Spamhaus abgewiesen, deshalb gibt es keinen Weiterleiter.
+- Ab der eingestellten Anzahl Treffer (Standard: 1, einstellbar 1 bis 20, "Sperren ab … Listen") wird das Relay automatisch gesperrt, mit der Liste als Begründung. Steht es unter dieser Schwelle, hebt der Loadbalancer die automatische Sperre wieder auf. Manuelle Sperren hebt er nie selbst auf. Die automatische Sperre lässt sich abschalten ("Gelistete Relays automatisch sperren"), dann werden Treffer nur angezeigt.
+- Antworten der Form `127.255.255.x` (Abfrage abgelehnt, typisch bei großen öffentlichen Resolvern) und Zeitüberschreitungen zählen nicht als Treffer, sondern als "keine Antwort" und werden beim Relay vermerkt. Für eine Liste ohne Antwort gilt der Stand der letzten Prüfung weiter: Ein gelistetes Relay wird nicht freigegeben, nur weil eine Liste einmal nicht antwortet.
+- Bei jedem Lauf prüft der Loadbalancer jede Liste mit den Testeinträgen nach RFC 5782: `127.0.0.2` muss gelistet sein, `127.0.0.1` darf es nicht. Besteht eine Liste diesen Test nicht (abgeschaltete Liste, die alles listet, oder ein Resolver, der Antworten umschreibt), zählt sie in diesem Lauf als "keine Antwort" und kann kein Relay sperren. Der Hinweis steht beim Relay.
+- Das letzte verfügbare Relay wird nie automatisch gesperrt. Ist ein Relay gelistet und es gibt kein anderes, das nicht gesperrt, erreichbar und schon einmal geprüft ist, bleibt es aktiv. Das steht dann nur im Log. Von Hand kann man trotzdem jedes Relay sperren.
+- **Manuelle Freigabe übersteuert die Automatik.** Gibt der Admin ein Relay frei, das gerade gelistet ist (egal ob es automatisch oder von Hand gesperrt war), merkt sich der Loadbalancer die Listen, auf denen es steht, und sperrt es deswegen nicht wieder. Die Übersteuerung endet von selbst, wenn das Relay auf keiner Liste mehr steht oder auf einer weiteren Liste auftaucht; dann gilt die Automatik wieder. Beides steht im Protokoll ("Auto-Sperre übersteuert", "Übersteuerung beendet").
+- Läuft eine befristete manuelle Sperre ab, während das Relay noch gelistet ist (und die Automatik es sperren würde), wird daraus direkt eine automatische Sperre. Das Relay wird also nicht für einen Prüfzyklus freigegeben.
+- Wird die Blacklist-Prüfung oder die automatische Sperre ausgeschaltet oder die Liste der Zonen geleert, hebt der Loadbalancer alle automatischen Sperren auf (je ein Protokolleintrag). Manuelle Sperren bleiben.
+- Geprüft wird die öffentliche IPv4-Adresse. Sie wird entweder aus `RELAYS` (`host=1.2.3.4`) bzw. dem Relay-Eintrag im Dashboard genommen oder aus dem Hostnamen aufgelöst. Ist das keine öffentliche IP (z. B. 10.x), steht im Dashboard ein Hinweis und es wird nicht geprüft. Trage dann die öffentliche IP ein.
+- Spamhaus verlangt bei höherem Abfragevolumen einen DQS-Key (kostenlose Registrierung bei Spamhaus). Den Key trägst du im Dashboard unter Einstellungen ein (nur Kleinbuchstaben und Ziffern, 10 bis 64 Zeichen). Mit Key wird `zen.spamhaus.org` (und jede weitere `*.spamhaus.org`-Zone in der Liste) statt direkt über `<key>.zen.dq.spamhaus.net` abgefragt, nie zusätzlich. Ohne Key wird `zen.spamhaus.org` direkt über den eingebauten Resolver abgefragt. Der Key steht in der Datenbank (und damit im Backup), das Dashboard zeigt ihn nicht mehr an.
+
+## Voraussetzungen
+
+- Linux-Server (x86-64, das Image wird nur für `linux/amd64` gebaut) mit Docker und dem Compose-Plugin (`docker compose version` muss funktionieren), `curl` und `tar`. `setup.sh` muss als root oder als Mitglied der Gruppe `docker` laufen.
+- Der Container läuft im Host-Netzwerk (`network_mode: host`). So sieht Postfix die echten Client-IPs für die Whitelist und sendet mit der IP des Servers.
+- Diese Ports müssen frei sein: 25, 587, 8443 (alle per `.env` änderbar) und der interne DNS-Port 5335 (UDP und TCP, nur auf 127.0.0.1). Ein auf dem Host laufender Mailserver (Postfix, Exim) blockiert Port 25. `setup.sh` prüft das bei `install` und `start` (mit `ss`) und warnt.
+- Die Relays müssen die öffentliche IP dieses Servers whitelisten (Relay-Zugriff ohne Anmeldung). Sonst nehmen sie keine Mails an.
+- Der Server muss die Relays auf Port 25 (bzw. den angegebenen Port) erreichen.
+- Ausgehend DNS ins Internet: UDP und TCP, Port 53. Der eingebaute Resolver fragt die Root- und Autoritativen Server direkt. Ohne das funktionieren die Blacklist-Abfragen nicht.
+- Für das Dashboard ein Reverse-Proxy mit TLS (z. B. Caddy). Der Container spricht dort nur HTTP.
+
+## Installation
+
+Es genügt eine Datei: `setup.sh`. Sie legt neben sich alles an (`docker-compose.yml`, `.env`, `data/`, `backups/`). Lege sie also zuerst in ein eigenes Verzeichnis, z. B. `/opt/smtp-relay`.
+
+Öffentliches Repository:
+
+```bash
+sudo mkdir -p /opt/smtp-relay && cd /opt/smtp-relay
+sudo curl -fsSL -o setup.sh https://raw.githubusercontent.com/getZorma/SMTP-Loadbalancer/main/setup.sh
+sudo chmod +x setup.sh
+sudo ./setup.sh install
+```
+
+Privates Repository: ein GitHub-Token (Personal Access Token) mit Leserecht auf den Inhalt (`contents:read`) und, für das Image, `read:packages`. Das Token gehört nicht in die Kommandozeile (andere Benutzer sehen sie in `ps`). Deshalb liest `curl` den Header von der Standardeingabe und `sudo` gibt die Variable per `--preserve-env` weiter:
+
+```bash
+read -rs GITHUB_TOKEN; export GITHUB_TOKEN
+sudo mkdir -p /opt/smtp-relay && cd /opt/smtp-relay
+printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github.raw"\n' "$GITHUB_TOKEN" \
+  | sudo curl -fsSL -K - -o setup.sh "https://api.github.com/repos/getZorma/SMTP-Loadbalancer/contents/setup.sh?ref=main"
+sudo chmod +x setup.sh
+sudo --preserve-env=GITHUB_TOKEN ./setup.sh install
+unset GITHUB_TOKEN
+```
+
+Das Token wird in `.env` gespeichert (Datei nur für den Besitzer lesbar, Rechte 600) und von `setup.sh` für den Login bei `ghcr.io` und für das self-update benutzt. Es gelangt nicht in den Container (siehe [Konfiguration](#konfiguration-env)). `docker login` legt das Token außerdem in `~/.docker/config.json` des ausführenden Benutzers ab (bei `sudo`: `/root/.docker/config.json`), dort nur Base64-kodiert. Ein privates Image auf GHCR lässt sich ohne Token mit `read:packages` nicht laden.
+
+`install` fragt:
+
+1. Hostname (FQDN) des Loadbalancers, z. B. `smtp-lb.example.com`. Er wird als Postfix-Hostname und im TLS-Zertifikat verwendet.
+2. Die Relays, kommagetrennt: `host[:port][=öffentliche_IP]`, z. B. `smtp-relay-01.example.com=203.0.113.11,smtp-relay-02.example.com=203.0.113.12,smtp-relay-03.example.com=203.0.113.13,smtp-relay-04.example.com=203.0.113.14`
+3. Netze, die auf Port 25 ohne Anmeldung senden dürfen (CIDR, kommagetrennt, leer = nur Port 587).
+4. Das Passwort für das Dashboard (mindestens 10 Zeichen).
+
+Die Relays aus `RELAYS` werden nur beim allerersten Start in die Datenbank übernommen. Danach verwaltest du sie im Dashboard. Eine spätere Änderung von `RELAYS` in `.env` hat keine Wirkung.
+
+Ohne Terminal (Automatisierung) gehen alle Werte als Umgebungsvariablen. Alle Schlüssel aus der Tabelle unter [Konfiguration](#konfiguration-env) werden übernommen und geprüft, zusätzlich `ADMIN_PASSWORD`. Ohne Terminal ist `RELAYS` Pflicht, `ADMIN_PASSWORD` ebenfalls. `MAIL_HOSTNAME` ist Pflicht, wenn `hostname -f` keinen FQDN liefert. `MYNETWORKS` darf leer bleiben.
+
+```bash
+read -rs ADMIN_PASSWORD; export ADMIN_PASSWORD
+export MAIL_HOSTNAME=smtp-lb.example.com MYNETWORKS=10.0.0.0/8
+export RELAYS=smtp-relay-01.example.com,smtp-relay-02.example.com
+sudo --preserve-env=ADMIN_PASSWORD,MAIL_HOSTNAME,MYNETWORKS,RELAYS ./setup.sh install
+unset ADMIN_PASSWORD
+```
+
+`sudo` reicht Umgebungsvariablen sonst nicht weiter. Das Passwort nie als Argument übergeben (`sudo env ADMIN_PASSWORD=... ./setup.sh` oder `sudo ADMIN_PASSWORD=... ./setup.sh`): Es stünde in der Prozessliste und in der Shell-History. Wenn `--preserve-env` bei dir nicht erlaubt ist, als root-Shell (`sudo -i`) arbeiten. `setup.sh` nimmt `ADMIN_PASSWORD` sofort aus der Umgebung und gibt es nur über die Standardeingabe an den Container weiter. Es steht weder in `.env` noch in Argumenten oder der Umgebung von `docker`.
+
+Läuft `install` bei vorhandener `.env` erneut (z. B. nach einem Abbruch), werden `MAIL_HOSTNAME`, `RELAYS` und `MYNETWORKS` aus der Umgebung ignoriert (mit Warnung). Ist noch kein Dashboard-Passwort gesetzt, fragt `install` danach, sofern ein Terminal da ist oder `ADMIN_PASSWORD` gesetzt ist.
+
+Am Ende zeigt `setup.sh` eine Zusammenfassung. Danach: Relays whitelisten lassen, Reverse-Proxy einrichten (siehe unten), Port 8443 per Firewall einschränken.
+
+## setup.sh – Befehle
+
+`setup.sh` arbeitet immer im Verzeichnis, in dem die (aufgelöste) Datei liegt, egal von wo oder über welchen Symlink es aufgerufen wird. Pfade mit Leerzeichen sind erlaubt.
+
+| Befehl | Wirkung |
+|---|---|
+| `./setup.sh install` | Erstinstallation. Bei vorhandener `.env` wird nichts abgefragt, fehlende Schlüssel werden ergänzt und der Container gestartet. |
+| `./setup.sh update [--no-self-update]` | Aktualisiert zuerst `setup.sh` selbst (außer mit `--no-self-update`), ergänzt neue Schlüssel in `.env`, schreibt `docker-compose.yml` neu, lädt das Image und erstellt den Container neu, wenn sich Image oder Konfiguration geändert haben. Schlägt das Laden des Images fehl, bricht `update` ab und der laufende Container bleibt unverändert. Startet die neue Version nicht, nennt `setup.sh` das bisherige Image (ID, Digest) und den Befehl für den Rückweg (siehe [Updates](#updates)). |
+| `./setup.sh self-update` | Aktualisiert nur `setup.sh`. Die alte Version bleibt als `.setup.sh.bak`. |
+| `./setup.sh passwd` | Setzt ein neues Dashboard-Passwort (Container muss laufen). Fragt zweimal ohne Anzeige, oder nimmt `ADMIN_PASSWORD` aus der Umgebung. Alle Dashboard-Sitzungen werden beendet. |
+| `./setup.sh status` | Container-Status, Version, Antwort des Dashboards, Länge der Warteschlange. Exit-Code 1, wenn der Container fehlt oder nicht läuft oder das Dashboard nicht antwortet (für Monitoring). |
+| `./setup.sh logs [-f]` | Container-Logs, die letzten 200 Zeilen (`-f` = fortlaufend). |
+| `./setup.sh start` / `stop` | Container starten / anhalten. Daten und Warteschlange bleiben erhalten. Ein angehaltener Container startet auch nach einem Neustart des Servers nicht von selbst. |
+| `./setup.sh restart` | Container neu erstellen. Nötig, damit Änderungen an `.env` wirken. Ungültige Werte in `.env` werden vorher abgelehnt, der laufende Container bleibt dann unverändert. |
+| `./setup.sh backup` | Sicherung nach `backups/` (die neuesten 14 bleiben). Siehe [Backup](#backup-und-wiederherstellung). |
+| `./setup.sh uninstall [--purge]` | Entfernt Container und Image (samt dem Rückweg-Tag `:previous`). `data/`, `.env`, `backups/` und `docker-compose.yml` bleiben. Mit `--purge` werden auch `data/` (inkl. Mail-Warteschlange), `.env`, `backups/`, `docker-compose.yml` und `.setup.sh.bak` gelöscht; nur `setup.sh` bleibt. Beides verlangt zur Bestätigung den Namen des Verzeichnisses, `--purge` zusätzlich das Wort `LÖSCHEN`. Die Antworten werden von der Standardeingabe gelesen. |
+| `./setup.sh version` | Versionen von `setup.sh`, Image und Dienst. |
+| `./setup.sh help` | Hilfe. |
+
+Ohne Argument zeigt `setup.sh` den Status (wenn installiert) oder startet die Installation. Weitere Schreibweisen: `password`, `--version`/`-V`, `--help`/`-h`.
+
+Schreibende Befehle brauchen Schreibrechte im Verzeichnis, sonst brechen sie mit einem Hinweis auf `sudo` ab. Wurde einmal mit `sudo` installiert, gehört `.env` root (Rechte 600), und auch alle späteren Aufrufe brauchen `sudo`.
+
+`start`, `restart`, `install` und `update` schreiben `docker-compose.yml` jedes Mal neu. Änderungen von Hand gehen verloren. Der Container läuft darin mit einem frischen `/run` (tmpfs, damit nach einem unsauberen Stopp keine alten PID-Dateien den Start verhindern), ohne die Capability `NET_RAW` und mit `no-new-privileges`.
+
+Gehört `data/` dem Container (root) und läuft `setup.sh` nicht als root, löscht `uninstall --purge` den Inhalt über einen kurzen Container mit dem Image. Ist das Image nicht mehr da (z. B. nach einem früheren `uninstall` ohne `--purge`), bleibt `data/` stehen und `setup.sh` nennt den `sudo rm -rf`-Befehl dafür. Läuft der Container nach `docker compose down` noch, löscht `--purge` nichts.
+
+## Konfiguration (.env)
+
+`.env` liegt neben `setup.sh`. Nach Änderungen: `./setup.sh restart`. Bei Updates ergänzt `setup.sh` neue Schlüssel (mit Standardwert), überschreibt aber nie vorhandene Werte.
+
+| Schlüssel | Standard | Bedeutung |
+|---|---|---|
+| `MAIL_HOSTNAME` | (wird abgefragt) | FQDN des Loadbalancers (SMTP-Banner, HELO, Zertifikat). |
+| `RELAYS` | (wird abgefragt) | Start-Liste `host[:port][=öffentliche_IP]`, kommagetrennt. Wirkt nur beim ersten Start, danach Dashboard. |
+| `MYNETWORKS` | leer | Netze (CIDR, komma- oder leerzeichengetrennt), die auf `SMTP_PORT` ohne Anmeldung senden dürfen. `127.0.0.0/8` und `::1` sind immer erlaubt. Netze größer als `/8` (IPv4) bzw. `/32` (IPv6) werden abgelehnt (praktisch ein offenes Relay); der Container startet dann nicht, `setup.sh` lehnt den Wert schon vorher ab. |
+| `SMTP_PORT` | `25` | Port ohne Anmeldung. |
+| `SUBMISSION_PORT` | `587` | Port mit STARTTLS und Anmeldung. |
+| `HTTP_PORT` | `8443` | Dashboard, unverschlüsseltes HTTP. |
+| `HTTP_BIND` | `0.0.0.0` | Adresse für das Dashboard. `127.0.0.1`, wenn der Proxy auf demselben Server läuft. |
+| `DNS_PORT` | `5335` | Port des eingebauten DNS-Resolvers (nur 127.0.0.1). |
+| `TRUSTED_PROXIES` | `127.0.0.1,::1` | IPs oder Netze (CIDR, z. B. `172.18.0.0/16`) des Reverse-Proxys. Nur von dort wird `X-Forwarded-For` ausgewertet (Client-IP für die Login-Bremse und das Protokoll). |
+| `MESSAGE_SIZE_LIMIT` | `52428800` | Maximale Mailgröße in Bytes (50 MB). Kündigt ein Relay per EHLO ein kleineres Limit an (`SIZE`), gilt das kleinere (siehe [Grenzen](#grenzen)). |
+| `ADMIN_USER` | `admin` | Benutzername im Dashboard. |
+| `TZ` | `Europe/Berlin` | Zeitzone im Container (Zeitstempel im Postfix-Log). |
+| `INET_PROTOCOLS` | `all` | Postfix: `all`, `ipv4` oder `ipv6`. |
+| `SMTPLB_IMAGE` | `ghcr.io/getzorma/smtp-loadbalancer:latest` | Anderes Image oder Tag, z. B. um eine Version festzuhalten. Ein Name ohne `/` (z. B. `smtplb:dev`) gilt als lokal gebautes Image und wird nicht geladen. |
+| `SMTPLB_CONTAINER` | `smtp-relay` | Name des Containers (und des Compose-Projekts). |
+| `GITHUB_TOKEN` | leer | Nur für private Repositories: Login bei GHCR (`read:packages`) und self-update (`contents:read`). |
+| `SMTPLB_BRANCH` | `main` | Branch, aus dem sich `setup.sh` aktualisiert. |
+
+Beim Self-Update lässt sich die Quelle mit der Umgebungsvariablen (oder dem `.env`-Schlüssel) `SMTPLB_SETUP_URL` ersetzen, z. B. durch einen Spiegel oder `file:///pfad/setup.sh`. Das Token wird nie an eine solche Adresse geschickt.
+
+**Was im Container ankommt.** `docker-compose.yml` enthält kein `env_file`, sondern eine feste Liste: `MAIL_HOSTNAME`, `RELAYS`, `MYNETWORKS`, `SMTP_PORT`, `SUBMISSION_PORT`, `HTTP_PORT`, `HTTP_BIND`, `DNS_PORT`, `TRUSTED_PROXIES`, `MESSAGE_SIZE_LIMIT`, `ADMIN_USER`, `TZ`, `INET_PROTOCOLS`. `GITHUB_TOKEN`, `SMTPLB_IMAGE`, `SMTPLB_CONTAINER`, `SMTPLB_BRANCH` und `ADMIN_PASSWORD` bleiben auf dem Host und sind in `docker inspect` und `/proc/1/environ` des Containers nicht zu finden. Prüfen:
+
+```bash
+docker inspect smtp-relay --format '{{range .Config.Env}}{{println .}}{{end}}'
+```
+
+Nach dem Update von einer älteren `setup.sh`, die noch `env_file: .env` benutzte, wird der Container einmal neu erstellt und enthält das Token dann nicht mehr.
+
+**Regeln für Werte.** Werte ohne Anführungszeichen schreiben (Anführungszeichen um den ganzen Wert und ein Kommentar nach ` #` sind erlaubt, ebenso ein vorangestelltes `export`). Bei doppelten Schlüsseln gilt der letzte. Leerzeichen am Ende und CRLF-Zeilenenden stören nicht. Ein `$` im Wert ist verboten, denn Compose würde es als Variable auswerten und den Wert stillschweigend verändern. `setup.sh` lehnt eine `.env` mit `$` oder mit ungültigen Werten (Ports, Netze, Relays, Zeitzone, `INET_PROTOCOLS`, `HTTP_BIND` usw.) vor jedem Start oder Neustart ab und lässt den laufenden Container in Ruhe. Für die Compose-Interpolation zählt nur `.env`, nicht die Umgebung der Shell, aus der `setup.sh` aufgerufen wird.
+
+Alles, was sich im Betrieb ändert (Relays, Anteil aktiver Relays, Blacklist-Einstellungen, Aufbewahrung, SMTP-Benutzer), steht in der Datenbank und wird im Dashboard gepflegt, nicht in `.env`.
+
+## Reverse-Proxy (Caddy) für das Dashboard
+
+Das Dashboard spricht nur HTTP. Ein Caddy davor übernimmt TLS und Zertifikate.
+
+```caddyfile
+smtp-lb-admin.example.com {
+    reverse_proxy 127.0.0.1:8443
+}
+```
+
+Caddy setzt `X-Forwarded-For` und `X-Forwarded-Proto` selbst. Das Dashboard setzt das Session-Cookie nur dann als `Secure`, wenn der Proxy `X-Forwarded-Proto: https` mitschickt.
+
+- Läuft Caddy auf demselben Server, setze `HTTP_BIND=127.0.0.1`. Dann ist das Dashboard von außen nicht erreichbar. `TRUSTED_PROXIES=127.0.0.1,::1` (Standard) passt.
+- Läuft Caddy auf einem anderen Server, lasse `HTTP_BIND=0.0.0.0`, erlaube Port 8443 in der Firewall nur für dessen IP und setze `TRUSTED_PROXIES=<IP von Caddy>`.
+- Läuft Caddy selbst in Docker (Bridge-Netz), sieht das Dashboard die Docker-Gateway-IP (z. B. `172.18.0.1`) als Absender. Trage diese in `TRUSTED_PROXIES` ein.
+- Läuft Caddy in einem Docker-Netz mit wechselnden Adressen, darf `TRUSTED_PROXIES` auch ein Netz enthalten, z. B. `172.18.0.0/16`.
+- Stimmt `TRUSTED_PROXIES` nicht, sieht das Dashboard als Client-IP immer die IP des Proxys. Die Bremse bei falschen Passwörtern sperrt dann alle gemeinsam (auch den Admin). Kommt `X-Forwarded-For` von einer Adresse, die nicht in `TRUSTED_PROXIES` steht, schreibt der Dienst deshalb einmal eine Warnung ins Log (`./setup.sh logs`). Die Bremse greift nach 5 Fehlversuchen innerhalb von 10 Minuten von derselben IP und gilt, bis der älteste dieser Fehlversuche 10 Minuten zurückliegt. Jeder Versuch zählt schon vor der Passwortprüfung, auch viele gleichzeitige Versuche ergeben also höchstens 5 Prüfungen. In dieser Zeit wird auch das richtige Passwort abgewiesen (HTTP 429). Ein erfolgreicher Login setzt den Zähler zurück, ein Neustart des Containers ebenfalls.
+
+Beispiel (ufw) für Caddy auf `192.0.2.20`:
+
+```bash
+sudo ufw allow from 192.0.2.20 to any port 8443 proto tcp
+sudo ufw deny 8443/tcp
+```
+
+Docker setzt bei veröffentlichten Ports eigene iptables-Regeln. Hier gilt das nicht, weil der Container im Host-Netzwerk läuft und `ufw` greift. Prüfe die Regeln trotzdem von außen.
+
+## Clients anbinden
+
+Port 25 (intern, ohne Anmeldung):
+
+- Nur Absender-IPs aus `MYNETWORKS` (und localhost) dürfen senden. Alle anderen werden abgewiesen (`Client host rejected`) und dürfen höchstens 30 Verbindungen pro Minute aufbauen. Der Loadbalancer ist kein offenes Relay.
+- Adressen mit `<` oder `>` (möglich in einem Local-Part in Anführungszeichen, z. B. `"a>b"@example.com`) werden mit `554 invalid address` abgelehnt, auf Port 25 und 587. Solche Adressen könnten sonst Felder im Postfix-Log und damit die Statistik fälschen. Normale Adressen, auch in Anführungszeichen, und der leere Absender `<>` (Bounces) gehen durch.
+- Als SMTP-Server im Client bzw. Smarthost den Loadbalancer (`MAIL_HOSTNAME`) eintragen, Port 25, keine Anmeldung. TLS ist auf diesem Port optional.
+
+Port 587 (mit Anmeldung):
+
+- Benutzer legst du im Dashboard an (Einstellungen, "SMTP-Benutzer"; Name: `a-z 0-9 . _ @ + -`, Passwort mindestens 12 Zeichen, "Erzeugen" macht eines). Das Passwort wird nur direkt nach dem Anlegen angezeigt. Gespeichert wird nur ein Hash (Argon2id, 19 MiB, 2 Durchläufe). Hashes aus Version 1.0 (PBKDF2) funktionieren weiter; ein neues Passwort wird als Argon2id gespeichert.
+- Im Client: Server `MAIL_HOSTNAME`, Port 587, Verschlüsselung STARTTLS (erforderlich, ohne TLS wird nicht angemeldet), Anmeldung mit Benutzername und Passwort (PLAIN/LOGIN).
+
+TLS-Zertifikat:
+
+- Beim ersten Start erzeugt der Dienst ein selbstsigniertes Zertifikat (10 Jahre, CN = `MAIL_HOSTNAME`). Clients, die das Zertifikat prüfen, melden einen Fehler, solange es nicht vertraut ist.
+- Eigenes Zertifikat verwenden: Kette in `data/tls/cert.pem` und Schlüssel in `data/tls/key.pem` ablegen und `./setup.sh restart` ausführen.
+
+```bash
+sudo cp fullchain.pem data/tls/cert.pem
+sudo cp privkey.pem   data/tls/key.pem
+sudo chmod 600 data/tls/key.pem
+./setup.sh restart
+```
+
+## Dashboard
+
+Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit `ADMIN_USER` und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat sechs Bereiche, dazu "Abmelden":
+
+- **Übersicht**: alle Relays mit Zustand (aktiv, standby, gesperrt, nicht erreichbar), Hinweis bei Notbetrieb ("aktiv trotz Sperre", "wird aber weiter benutzt"), Lastanteil (Anteil an den erfolgreichen Übergaben der letzten Stunde bzw. 24 Stunden), Zahl der zurückgestellten Zustellversuche und Bounces, angekündigte Höchstgröße (SIZE), Blacklist-Ergebnis, Ergebnis des letzten SMTP-Tests und letzter Fehler. Hier sperrst du Relays (mit Begründung und optionalem Ablaufdatum) und gibst sie wieder frei. "Jetzt prüfen" startet Erreichbarkeitstest und Blacklist-Abfrage sofort.
+- **Statistik**: Verlauf und Ranglisten für 24 Stunden, 7, 30 oder 90 Tage: Last je Relay, Absenderdomains, Empfängerdomains, einliefernde Clients (IP und Login). Auf ein Relay einschränkbar (die Clients-Liste gibt es nur gesamt).
+- **Zustellungen**: einzelne Zustellversuche und abgelehnte Einlieferungen mit Status, Relay, Domains, Client und Antwort des Relays. Filter: Alle, Nur Probleme, Zugestellt, Zurückgestellt, Unzustellbar, Abgelehnt. Die Suche findet Teile von Domains, Client-IP, Login, Queue-ID und Antworttext.
+- **Warteschlange**: aktuelle Mails in der Postfix-Warteschlange (Domains, Grund der Verzögerung). "Jetzt zustellen" stößt einen Zustellversuch für alle sofort an.
+- **Einstellungen**: "Relays verwalten" (anlegen, bearbeiten, löschen), "Verteilung & Prüfungen" (Anteil aktiver Relays, Intervall der Erreichbarkeitsprüfung, Blacklist-Prüfung ein/aus, automatische Sperre, Schwelle, Intervall, Blacklist-Zonen, Spamhaus-DQS-Key, Verschlüsselung zu den Relays, Aufbewahrung), "Server (nur lesen)" (erlaubte Netze, Ports und Mailgröße aus `.env`), "SMTP-Benutzer" und "Admin-Passwort ändern".
+
+**Zählweise.** "Zugestellt" und "unzustellbar" zählen je Empfänger. "Zurückgestellt" zählt zurückgestellte Zustellversuche: Jeder erneute Versuch derselben Mail wird wieder gezählt (eine Mail, die viermal scheitert und dann ankommt, ergibt vier zurückgestellte Versuche und eine Zustellung). Eine Mail, die bis zum Ende der Frist (5 Tage) nicht zugestellt werden konnte, zählt einmal als unzustellbar. Das Volumen zählt jede Mail einmal, auch bei mehreren Empfängern. Abgelehnte Einlieferungen stehen in der Statistik unter "(abgelehnt)" statt unter den vom Client behaupteten Domains; als Einzelzeilen unter "Zustellungen" werden je Client-IP und Stunde höchstens 20 gespeichert (gezählt werden alle).
+
+### Verschlüsselung zu den Relays
+
+Unter Einstellungen, "Verschlüsselung zu den Relays (TLS)":
+
+| Einstellung | Wirkung (Postfix `smtp_tls_security_level`) |
+|---|---|
+| Opportunistisch (Standard) | `may`: TLS, wenn das Relay es anbietet, sonst unverschlüsselt. Ein Angreifer im Netz zwischen Loadbalancer und Relay kann die Verschlüsselung unterdrücken. |
+| TLS erzwingen | `encrypt`: nur verschlüsselt. Das Zertifikat des Relays wird nicht geprüft; das schützt vor Mitlesen, nicht vor einem untergeschobenen Relay. |
+| TLS mit Zertifikatsprüfung | `secure`: nur verschlüsselt und nur, wenn das Zertifikat gültig ist und zum Hostnamen des Relays passt. Relays, die per IP-Adresse eingetragen sind oder ein selbstsigniertes Zertifikat haben, scheitern. |
+
+Achtung: Kann ein Relay das Verlangte nicht, werden alle Mails an dieses Relay zurückgestellt (nicht zurückgewiesen) und bleiben in der Warteschlange, bis die Einstellung geändert oder das Relay angepasst ist. Vorher prüfen, ob alle Relays STARTTLS (und ein passendes Zertifikat) haben.
+- **Protokoll**: Verlauf aller Änderungen (Sperren, Freigaben, automatische Aktivierungen, Anmeldungen, fehlgeschlagene Anmeldungen), die letzten 200 oder 1000 Einträge, filterbar.
+
+## Daten und Datenschutz
+
+Alles liegt in `data/` neben `setup.sh`. Die Unterverzeichnisse gehören root (der Container läuft als root). Die Mail-Warteschlange darin ist der einzige Ort, an dem noch nicht zugestellte Mails liegen: `data/` nicht löschen, solange dort noch Mails warten.
+
+| Pfad | Inhalt |
+|---|---|
+| `data/db/smtplb.sqlite` | Relays, Einstellungen, SMTP-Benutzer (Passwort-Hashes), Dashboard-Passwort (Argon2-Hash), Statistik, Protokoll |
+| `data/tls/` | `cert.pem`, `key.pem` |
+| `data/spool/` | Postfix-Warteschlange (enthält die Mails bis zur Übergabe) |
+| `data/log/mail.log` | Postfix-Log (rotiert ab 50 MB, es bleiben 5 alte Dateien, komprimiert) |
+
+**Was im Dashboard (Datenbank) steht:**
+
+- Absender- und Empfängerdomain (nicht die vollständige Adresse),
+- IP des Clients und, bei Port 587, den Login-Namen,
+- Zeitpunkt, Größe, Status (zugestellt, zurückgestellt, unzustellbar, abgelehnt), Relay und die Statusmeldung des Relays bzw. von Postfix (höchstens 300 Zeichen).
+
+Nicht gespeichert werden Betreff und Inhalt der Mails und keine Adressen. Die Statusmeldung ist freier Text des Relays; manche Relays wiederholen darin die Empfängeradresse (z. B. `550 5.1.1 <name@example.com>: Recipient address rejected`). Vor dem Speichern ersetzt der Dienst darin jede Adresse durch `…@domain` (im Beispiel: `550 5.1.1 …@example.com: Recipient address rejected`). Das gilt auch für den Grund der Verzögerung in der Ansicht "Warteschlange".
+
+Rechte: `data/db/` ist nur für root lesbar (0700, Datenbankdateien 0600), ebenso `data/log/` (0700). `data/` selbst bleibt für Postfix durchsuchbar.
+
+**`data/log/mail.log` enthält dagegen die vollständigen Absender- und Empfängeradressen** (Zeilen mit `from=<…>` und `to=<…>`), dazu Client-IPs und Login-Namen, und für jede Mail Größe, Relay und Status. Die Datenbank des Dashboards enthält nur Domains, Client-IPs und Login-Namen, das Postfix-Log aber alles. Beschränke den Zugriff auf `data/` (Rechte, Backups, Log-Sammler) entsprechend und berücksichtige die Datei in deiner Aufbewahrungs- und Löschpflicht. Sie wird nur nach Größe rotiert (50 MB, 5 Dateien), nicht nach Alter.
+
+Aufbewahrung in der Datenbank (Standard, im Dashboard unter Einstellungen einstellbar):
+
+- Einzelne Zustellungen: 14 Tage ("Einzelne Zustellungen aufbewahren", 1 bis 365).
+- Stündliche Summen der Statistik: 90 Tage ("Statistik aufbewahren", 1 bis 3650).
+- Protokoll der Änderungen: 365 Tage (fest).
+- Metadaten der Mails in der Warteschlange (Client-IP, Login, Absenderdomain): 8 Tage (fest).
+
+Ältere Einträge löscht der Dienst automatisch (alle 10 Minuten).
+
+## Backup und Wiederherstellung
+
+```bash
+./setup.sh backup
+```
+
+Das Archiv `backups/smtp-relay-<Datum>-<Uhrzeit>.tar.gz` enthält:
+
+- `data/db/`: eine konsistente Kopie der Datenbank (SQLite-Backup bei laufendem Betrieb, mit Integritätsprüfung),
+- `data/tls/`: Zertifikat und privater Schlüssel,
+- `.env` (mit `GITHUB_TOKEN`, falls gesetzt) und `docker-compose.yml`.
+
+Es enthält Passwort-Hashes, den privaten TLS-Schlüssel und das Token und ist deshalb nur für den Besitzer lesbar (Rechte 600, `backups/` 700). Kopiere es nur verschlüsselt oder auf gesicherte Ziele. Es bleiben die neuesten 14 Archive im Verzeichnis `backups/`. `backups/` liegt auf demselben Server wie die Daten: Für ein echtes Backup die Archive regelmäßig woandershin kopieren.
+
+**Nicht enthalten** sind die Mail-Warteschlange (`data/spool/`) und das Postfix-Log (`data/log/`). Mails, die bei einem Totalverlust noch in der Warteschlange lagen, sind weg. Das Backup funktioniert auch bei angehaltenem Container (dann über einen kurzen Hilfscontainer mit dem Image).
+
+**Wiederherstellen** (getestet: neuer, leerer Ordner, Archiv entpacken, `install`, danach Login mit dem alten Dashboard-Passwort, SMTP-Benutzer, Einstellungen, TLS-Zertifikat und Anmeldung auf Port 587 wie vorher):
+
+```bash
+# auf dem neuen Server: Verzeichnis anlegen und setup.sh hineinlegen (siehe Installation)
+cd /opt/smtp-relay
+sudo tar -xzf /pfad/zu/smtp-relay-XXXXXXXX-XXXXXX.tar.gz --strip-components=1
+sudo ./setup.sh install        # erkennt .env, startet den Container, fragt nichts
+```
+
+Das Entpacken legt `.env`, `docker-compose.yml` und `data/db/`, `data/tls/` an. `install` findet die `.env`, lädt das Image, startet den Container und lässt das Dashboard-Passwort unverändert (es steckt in der Datenbank). `docker-compose.yml` wird dabei sowieso neu geschrieben. Die Relays kommen aus der Datenbank, `RELAYS` in `.env` hat keine Wirkung mehr.
+
+In einer bestehenden Installation, deren Daten beschädigt oder verloren sind:
+
+```bash
+cd /opt/smtp-relay
+sudo ./setup.sh stop
+sudo mv data data.alt          # alten Stand aufheben, nicht löschen
+sudo tar -xzf /pfad/zu/smtp-relay-XXXXXXXX-XXXXXX.tar.gz --strip-components=1
+sudo ./setup.sh start
+```
+
+Danach prüfen: `./setup.sh status`, Login im Dashboard, SMTP-Benutzer unter Einstellungen. Auf einem neuen Server mit anderer IP: Relays die neue IP whitelisten lassen, DNS/Firewall/Reverse-Proxy anpassen, bei anderem Hostnamen `MAIL_HOSTNAME` in `.env` ändern und `./setup.sh restart` (das TLS-Zertifikat aus dem Backup gehört dann zum alten Namen; ein neues entsteht, wenn `data/tls/cert.pem` und `key.pem` gelöscht werden und der Container neu startet).
+
+## Updates
+
+```bash
+sudo ./setup.sh update
+```
+
+Das aktualisiert `setup.sh` selbst (und startet sich damit neu, mit denselben Argumenten), ergänzt neue Schlüssel in `.env`, lädt das neue Image und erstellt den Container neu. Mails in der Warteschlange bleiben in `data/spool` erhalten. Kurz vor dem Update ein `./setup.sh backup` zu machen kostet nichts. Der Container ist während des Austauschs einige Sekunden nicht erreichbar.
+
+- Ohne Aktualisierung des Skripts: `./setup.sh update --no-self-update`.
+- Die heruntergeladene `setup.sh` wird erst ersetzt, wenn sie ein Bash-Skript dieses Projekts ist, die Syntaxprüfung besteht und vollständig ist. Der Dateimodus bleibt erhalten, die vorherige Version liegt als `.setup.sh.bak` daneben. Ist `setup.sh` oder ihr Verzeichnis nicht beschreibbar, oder schlägt der Download fehl, macht `update` mit der vorhandenen Version weiter (mit Warnung). `self-update` allein bricht in dem Fall mit Fehler ab.
+- Eine bestimmte Version festhalten: in `.env` `SMTPLB_IMAGE=ghcr.io/getzorma/smtp-loadbalancer:<Tag>` setzen (Tags: `latest`, der Kurz-Hash des Commits, bei Releases der Git-Tag `v…`).
+- Lässt sich das Image nicht laden (Netzwerk, Token), bricht `update` mit Fehler ab. Der laufende Container wird dann nicht angerührt.
+
+**Zurück zur vorherigen Version.** Bevor das neue Image geladen wird, merkt sich `setup.sh` das bisher laufende Image unter dem Tag `<repository>:previous` (z. B. `ghcr.io/getzorma/smtp-loadbalancer:previous`; es bleibt nur das jeweils letzte). Startet der neue Container nicht, oder nach einem erfolgreichen Update, gibt `setup.sh` das bisherige Image (ID, Digest, Version) und den Rückweg aus, etwa:
+
+```bash
+docker tag ghcr.io/getzorma/smtp-loadbalancer:previous ghcr.io/getzorma/smtp-loadbalancer:latest && /opt/smtp-relay/setup.sh restart
+```
+
+Das ist ein Rückweg für das Image. Die Datenbank wird bei einem Update nicht zurückgesetzt. Der nächste `./setup.sh update` lädt wieder das neueste Image. Soll die alte Version dauerhaft bleiben, `SMTPLB_IMAGE` in `.env` auf das gewünschte Tag setzen.
+
+## Fehlersuche
+
+Erste Anlaufstellen: `./setup.sh status` und `./setup.sh logs -f`. Das Postfix-Log steht in `data/log/mail.log`.
+
+**Port 25 ist belegt** (`setup.sh` warnt bei `install` und `start`, der Container startet dann nicht oder beendet sich sofort wieder): Auf dem Host läuft meist ein eigener Mailserver.
+
+```bash
+sudo ss -ltunp | grep -E ':(25|587|8443|5335)\b'
+sudo systemctl disable --now postfix      # bzw. exim4
+```
+
+Alternativ andere Ports in `.env` (`SMTP_PORT`, `SUBMISSION_PORT`, `HTTP_PORT`, `DNS_PORT`) setzen und `./setup.sh restart`. Dann müssen die Clients den anderen Port verwenden. Die Prüfung von `setup.sh` meldet jeden Listener auf dem Port, auch wenn er nur an einer anderen Adresse lauscht. Ohne `ss` auf dem Server prüft sie nur 127.0.0.1 per TCP. Beim Erstellen eines Containers meldet `setup.sh` "Dienst läuft", sobald unter `HTTP_PORT` das Dashboard antwortet. Läuft dort schon eine andere Instanz dieses Dienstes, kann das täuschen: `docker ps` und `./setup.sh logs` prüfen.
+
+**Update oder Start schlägt fehl** ("Container ist abgestürzt", "antwortet nicht stabil"): `setup.sh` zeigt die letzten 40 Logzeilen. Bei `update` steht darunter der Rückweg (siehe [Updates](#updates)). Ein ungültiger Wert in `.env` wird schon vor dem Start abgelehnt und nennt den Schlüssel.
+
+**Ein Relay steht auf "nicht erreichbar":**
+
+- In der Übersicht steht die Meldung des letzten Tests (Zeitüberschreitung, Verbindung abgelehnt, falsches Banner).
+- Vom Server testen: `nc -vz smtp-relay-01.example.com 25`. Viele Provider und Firewalls blockieren ausgehend Port 25.
+- Das Relay muss die IP dieses Servers whitelisten, sonst weist es Mails ab (steht dann in den Zustellungen als Fehler).
+- Der Hostname muss vom Server aus auflösbar sein.
+
+**Blacklist-Abfragen schlagen fehl** (Hinweis "keine Antwort von: …" bei den Relays oder im Log "Eigener Resolver antwortet nicht"):
+
+- Der eingebaute Resolver braucht ausgehend UDP und TCP auf Port 53 ins Internet (er fragt Root- und Autoritative Server selbst). Ist das gesperrt, laufen die Abfragen in Zeitüberschreitungen.
+- Der Dienst fällt dann auf den System-Resolver des Servers zurück. Spamhaus antwortet darüber oft nicht.
+- Test im Container: `docker exec smtp-relay python -c "import dns.resolver as r;x=r.Resolver(configure=False);x.nameservers=['127.0.0.1'];x.port=5335;print(x.resolve('example.com','A')[0])"` (Containername aus `SMTPLB_CONTAINER`, Port aus `DNS_PORT`). Die Ausgabe ist eine IP-Adresse.
+- Bei einem Fehler in allen Listen wird eine automatische Sperre nicht aufgehoben.
+
+**Anmeldung auf Port 587 schlägt fehl:**
+
+- STARTTLS ist Pflicht. Ohne TLS gibt es keine Anmeldung.
+- Stürzt Dovecot ab, startet der Dienst es neu (Port 25 läuft weiter). Nur wenn Postfix selbst nicht mehr läuft, beendet sich der Container (und Docker startet ihn neu).
+- Benutzername kleingeschrieben, Passwort mindestens 12 Zeichen (Benutzer im Dashboard prüfen).
+- Dovecot-Fehler stehen in `./setup.sh logs`.
+
+**Port 25: "Relay access denied":** Die Absender-IP liegt nicht in `MYNETWORKS`. Beim Betrieb hinter NAT oder Docker ist es die Adresse nach der Übersetzung, die zählt. Eintragen, `./setup.sh restart`.
+
+**Dashboard nicht erreichbar oder Anmeldung wird gebremst:** `./setup.sh status` prüft die Antwort unter `HTTP_BIND:HTTP_PORT`. Nach 5 Fehlversuchen von derselben IP innerhalb von 10 Minuten wird der Login gesperrt, bis der älteste Fehlversuch 10 Minuten alt ist (Container-Neustart hebt die Sperre auf). Steht im Log "X-Forwarded-For von … das nicht in TRUSTED_PROXIES steht", teilen sich alle Benutzer die IP des Proxys: `TRUSTED_PROXIES` korrigieren. Anfragen mit mehr als 64 KiB werden mit HTTP 413 abgelehnt. Passwort vergessen: `./setup.sh passwd`.
+
+**`setup.sh` meldet "Keine Berechtigung für Docker" oder "Keine Leserechte für .env":** mit `sudo` ausführen. Wurde die Installation mit `sudo` gemacht, gehört `.env` root.
+
+## Grenzen
+
+- Der Loadbalancer ist ein Single Point of Failure. Fällt der Server aus, kommt keine Mail mehr durch. Die Relays selbst sind redundant, der Loadbalancer ist es nicht. Sorge für Überwachung und ein Backup.
+- Die Statistik zählt Übergaben an die Relays. Die endgültige Zustellung oder Ablehnung beim Empfängerserver passiert auf den Relays und ist hier nicht sichtbar. "Zugestellt" heißt: das Relay hat die Mail angenommen.
+- Blacklist-Prüfung gilt nur für IPv4-Adressen der Relays.
+- Postfix merkt sich das Ergebnis der letzten Transport-Abfrage. Gehen viele Mails nacheinander an dieselbe einzelne Empfängeradresse (z. B. ein Massenlauf an ein Postfach), laufen sie alle über dasselbe Relay. Gemischter Verkehr an verschiedene Adressen verteilt sich normal.
+- Höchstgröße: Kündigt ein Relay beim EHLO ein Limit an (`SIZE`), übernimmt der Loadbalancer das kleinste Limit aller benutzbaren (nicht gesperrten oder gerade aktiven) Relays als `message_size_limit`, höchstens aber `MESSAGE_SIZE_LIMIT`. Eine zu große Mail wird so schon bei der Einlieferung abgelehnt (`552`), statt später auf einem Teil der Relays zu bouncen. Relays ohne Angabe (oder `SIZE 0`) zählen nicht. Das angekündigte Limit steht in der Übersicht beim Relay und unter Einstellungen.
+- Es gibt einen Admin-Account für das Dashboard, keine Rollen.
+- Eine einzelne SQLite-Datenbank und eine Postfix-Instanz: gedacht für ein Mailaufkommen innerhalb eines Unternehmens, nicht für Massenversand.
+
+## Entwicklung
+
+Aufbau: `app/smtplb/` (Python-Dienst: Konfiguration, Auswahl der Relays, Postfix-/Dovecot-/Unbound-Steuerung, Blacklist-Prüfung, Web-API), `app/smtplb/static/` (Dashboard), `Dockerfile`, `setup.sh`, `tests/`.
+
+Image lokal bauen:
+
+```bash
+docker build -t smtplb:dev .
+```
+
+Mit `SMTPLB_IMAGE=smtplb:dev` in `.env` (oder als Umgebungsvariable bei `install`) benutzt `setup.sh` dieses lokale Image, ohne es zu laden.
+
+Unit-Tests (Python 3.12, kein Netzwerk, kein Postfix nötig):
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r tests/requirements.txt
+python -m pytest tests/unit -q
+```
+
+`tests/unit/conftest.py` setzt den Importpfad selbst, `PYTHONPATH=app` schadet aber nicht.
+
+Skript prüfen:
+
+```bash
+shellcheck setup.sh && bash -n setup.sh
+```
+
+Integrationstest (braucht Docker, `python3` und `curl` auf dem Host; startet vier Test-Relays auf `127.0.0.11` bis `127.0.0.14` und den Container im Host-Netzwerk, prüft Verteilung, Sperren, Ausfall, Statistik, Login auf Port 587, Warteschlange, TLS zu den Relays, SIZE, abgelehnte Adressen, Dovecot-Absturz, Neustart nach `docker kill` und Watchdog):
+
+```bash
+bash tests/integration/run.sh
+```
+
+Umgebungsvariablen für `tests/integration/run.sh`:
+
+| Variable | Standard | Wirkung |
+|---|---|---|
+| `IMAGE` | `smtplb:dev` | Image, das getestet wird. |
+| `SKIP_BUILD` | leer | Auf `1` setzen, um das Image nicht neu zu bauen. |
+| `KEEP` | leer | Bei einem Fehler Container und Daten nicht löschen. |
+| `SMTP_PORT`, `SUBMISSION_PORT`, `HTTP_PORT`, `DNS_PORT` | `2525`, `2587`, `28443`, `25335` | Ports des Containers unter Test. |
+| `CTL_PORT` | `2699` | Steuerport der Test-Relays. |
+| `PYTHON` | `python3` | Interpreter für die Test-Relays und die Prüfungen. |
+
+Die Relay-Ports 2601 bis 2604 sind fest. Ist einer der benutzten Ports schon belegt, bricht der Test sofort ab.
+
+CI: `.github/workflows/build.yml` führt bei jedem Push, Pull Request und manuell Unit-Tests, `shellcheck` und den Integrationstest aus. Bei Push auf `main` und bei Tags `v*` baut und veröffentlicht sie danach das Image `ghcr.io/getzorma/smtp-loadbalancer` (nur `linux/amd64`; Tags: `latest` für `main`, Kurz-Hash des Commits, bei Tags der Tag-Name).

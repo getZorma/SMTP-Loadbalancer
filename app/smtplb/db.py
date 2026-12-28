@@ -1,0 +1,176 @@
+"""SQLite-Zugriff: eine Verbindung, per Lock serialisiert."""
+import json
+import os
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS relays (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL DEFAULT 25,
+  public_ip TEXT NOT NULL DEFAULT '',
+  blocked INTEGER NOT NULL DEFAULT 0,
+  block_reason TEXT NOT NULL DEFAULT '',
+  block_until INTEGER,
+  block_auto INTEGER NOT NULL DEFAULT 0,
+  block_ts INTEGER,
+  healthy INTEGER NOT NULL DEFAULT 1,
+  health_fails INTEGER NOT NULL DEFAULT 0,
+  health_oks INTEGER NOT NULL DEFAULT 0,
+  health_msg TEXT NOT NULL DEFAULT '',
+  health_ts INTEGER,
+  last_ip TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 0,
+  active_since INTEGER,
+  dnsbl_listed TEXT NOT NULL DEFAULT '[]',
+  dnsbl_note TEXT NOT NULL DEFAULT '',
+  dnsbl_ts INTEGER,
+  dnsbl_ignore TEXT NOT NULL DEFAULT '[]',
+  size_limit INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(host, port)
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY, expires INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS smtp_users (
+  username TEXT PRIMARY KEY, hash TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+  actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS queue_meta (
+  qid TEXT PRIMARY KEY, ts INTEGER NOT NULL, client TEXT NOT NULL DEFAULT '',
+  sasl_user TEXT NOT NULL DEFAULT '', sender_domain TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0, counted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, qid TEXT NOT NULL,
+  sender_domain TEXT NOT NULL, rcpt_domain TEXT NOT NULL, relay_id INTEGER NOT NULL,
+  status TEXT NOT NULL, dsn TEXT NOT NULL, delay REAL NOT NULL, size INTEGER NOT NULL,
+  client TEXT NOT NULL, sasl_user TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS deliveries_ts ON deliveries(ts);
+CREATE INDEX IF NOT EXISTS deliveries_relay ON deliveries(relay_id);
+CREATE TABLE IF NOT EXISTS agg_hour (
+  hour INTEGER NOT NULL, relay_id INTEGER NOT NULL, sender_domain TEXT NOT NULL,
+  rcpt_domain TEXT NOT NULL, status TEXT NOT NULL,
+  count INTEGER NOT NULL, bytes INTEGER NOT NULL,
+  PRIMARY KEY (hour, relay_id, sender_domain, rcpt_domain, status)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS agg_client (
+  hour INTEGER NOT NULL, client TEXT NOT NULL, sasl_user TEXT NOT NULL,
+  status TEXT NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (hour, client, sasl_user, status)) WITHOUT ROWID;
+"""
+
+DEFAULT_SETTINGS = {
+    "active_percent": "50",
+    "health_interval": "30",
+    "dnsbl_enabled": "1",
+    "dnsbl_auto_block": "1",
+    "dnsbl_interval_min": "15",
+    "dnsbl_threshold": "1",
+    "dnsbl_zones": "zen.spamhaus.org b.barracudacentral.org bl.spamcop.net psbl.surriel.com "
+                   "bl.mailspike.net dnsbl-1.uceprotect.net dnsbl.dronebl.org",
+    "spamhaus_dqs_key": "",
+    "retention_days": "90",
+    "detail_retention_days": "14",
+    "relay_tls": "may",
+}
+
+# Spalten, die nach Version 1.0 dazukamen (bestehende Datenbanken werden ergänzt)
+MIGRATIONS = [
+    ("relays", "dnsbl_ignore", "TEXT NOT NULL DEFAULT '[]'"),
+    ("relays", "size_limit", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "created", "INTEGER NOT NULL DEFAULT 0"),
+    ("queue_meta", "counted", "INTEGER NOT NULL DEFAULT 0"),
+]
+INDEXES = """
+CREATE INDEX IF NOT EXISTS deliveries_ts_rs ON deliveries(ts, relay_id, status);
+CREATE INDEX IF NOT EXISTS deliveries_relay_err ON deliveries(relay_id) WHERE status!='sent';
+CREATE INDEX IF NOT EXISTS deliveries_rejected ON deliveries(client, ts) WHERE status='rejected';
+"""
+
+
+class DB:
+    def __init__(self, path: str):
+        if path != ":memory:":
+            # Passwort-Hashes, Sitzungen, Domains: nur für root lesbar
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            os.chmod(os.path.dirname(path), 0o700)
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.lock = threading.RLock()
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.executescript(SCHEMA)
+        for table, col, decl in MIGRATIONS:
+            if col not in {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        self.conn.executescript(INDEXES)
+        for k, v in DEFAULT_SETTINGS.items():
+            self.conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+        if path != ":memory:":
+            for f in (path, path + "-wal", path + "-shm"):
+                if os.path.exists(f):
+                    os.chmod(f, 0o600)
+
+    def q(self, sql, args=()):
+        with self.lock:
+            return self.conn.execute(sql, args).fetchall()
+
+    def one(self, sql, args=()):
+        with self.lock:
+            return self.conn.execute(sql, args).fetchone()
+
+    def x(self, sql, args=()):
+        with self.lock:
+            return self.conn.execute(sql, args)
+
+    @contextmanager
+    def tx(self):
+        with self.lock:
+            if self.conn.in_transaction:
+                yield self
+                return
+            self.conn.execute("BEGIN")
+            try:
+                yield self
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            else:
+                try:
+                    self.conn.execute("COMMIT")
+                except BaseException:
+                    # sonst liefen alle folgenden tx() in der toten Transaktion mit
+                    if self.conn.in_transaction:
+                        self.conn.execute("ROLLBACK")
+                    raise
+
+    # --- settings ---
+    def get(self, key, default=""):
+        row = self.one("SELECT value FROM settings WHERE key=?", (key,))
+        return row["value"] if row else default
+
+    def get_int(self, key, default=0):
+        try:
+            return int(self.get(key, str(default)))
+        except ValueError:
+            return default
+
+    def set(self, key, value):
+        self.x("INSERT INTO settings(key,value) VALUES(?,?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+    def audit(self, actor, action, detail=""):
+        self.x("INSERT INTO audit(ts,actor,action,detail) VALUES(?,?,?,?)",
+               (int(time.time()), actor, action, detail))
+
+    def relays(self):
+        out = []
+        for r in self.q("SELECT * FROM relays ORDER BY id"):
+            d = dict(r)
+            d["dnsbl_listed"] = json.loads(d["dnsbl_listed"] or "[]")
+            d["dnsbl_ignore"] = json.loads(d["dnsbl_ignore"] or "[]")
+            out.append(d)
+        return out

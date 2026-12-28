@@ -1,0 +1,1256 @@
+import calendar
+import json
+import os
+import re
+import stat
+import time
+import types
+
+import pytest
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+from conftest import add_relay, audit_actions
+from smtplb import auth, dnsbl, health, web
+from smtplb.core import Core
+from smtplb.web import INT_SETTINGS, create_app
+
+PASSWORD = "correct-horse-battery"
+HDR = {"X-Requested-With": "smtplb"}
+PUBLIC = {"/api/health", "/api/me", "/api/login", "/api/logout"}
+HOSTILE_HOSTS = ["a b", "a{b}", "a,b", "a\nb", "a$b", "a;b", "", " ", "-a", "a/b", "a:b", "ä.de", "a" * 300,
+                 "a..b\n.", "a'b", "a\"b"]
+
+
+@pytest.fixture
+def app_env(cfg, db, postfix, tmp_path, monkeypatch):
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<html>dashboard</html>")
+    (static / "app.js").write_text("console.log(1)")
+    monkeypatch.setattr(web, "STATIC", str(static))
+    os.makedirs(cfg.run_dir, exist_ok=True)
+    core = Core(cfg, db, postfix)
+    auth.set_admin_password(db, PASSWORD)
+    app = create_app(cfg, db, core)
+    probed = []
+    app.state.probe_soon = probed.append      # keine echte SMTP-Prüfung im Test
+    env = types.SimpleNamespace(cfg=cfg, db=db, core=core, postfix=postfix, app=app, static=static,
+                                probed=probed)
+    return env
+
+
+@pytest.fixture
+def anon(app_env):
+    return TestClient(app_env.app)
+
+
+@pytest.fixture
+def api(app_env):
+    """Angemeldeter Client mit CSRF-Header."""
+    c = TestClient(app_env.app)
+    tok = auth.create_session(app_env.db)
+    c.cookies.set(web.COOKIE, tok)
+    c.headers.update(HDR)
+    return c
+
+
+@pytest.fixture
+def relay_ids(app_env):
+    return [add_relay(app_env.db, f"mx{i}.example.net", public_ip=f"198.51.100.{i}") for i in range(1, 5)]
+
+
+def client_from(app, ip):
+    """TestClient mit anderer Absender-IP (scope["client"])."""
+    async def wrapped(scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope, client=(ip, 4711))
+        await app(scope, receive, send)
+    return TestClient(wrapped)
+
+
+# ---------- Zugriffsschutz ----------
+def concrete(path):
+    return re.sub(r"\{(\w+)\}", lambda m: "1" if m[1] != "name" else "x", path)
+
+
+def api_routes(app):
+    for r in app.routes:
+        if isinstance(r, APIRoute) and r.path.startswith("/api/"):
+            for m in sorted(r.methods - {"HEAD", "OPTIONS"}):
+                yield m, r.path
+
+
+def test_route_inventory_not_empty(app_env):
+    paths = {p for _, p in api_routes(app_env.app)}
+    assert {"/api/overview", "/api/relays", "/api/stats", "/api/settings", "/api/smtp-users"} <= paths
+    assert len(list(api_routes(app_env.app))) >= 20
+
+
+def test_every_protected_endpoint_returns_401_when_anonymous(app_env, anon):
+    checked = 0
+    for method, path in api_routes(app_env.app):
+        if path in PUBLIC:
+            continue
+        r = anon.request(method, concrete(path), json={}, headers=HDR)
+        assert r.status_code == 401, (method, path, r.status_code)
+        checked += 1
+    assert checked >= 15
+
+
+def test_anonymous_without_csrf_header_still_401_not_403(app_env, anon):
+    for method, path in api_routes(app_env.app):
+        if path not in PUBLIC and method != "GET":
+            assert anon.request(method, concrete(path), json={}).status_code == 401, (method, path)
+
+
+def test_public_endpoints_open(anon):
+    assert anon.get("/api/health").json() == {"ok": True, "app": "smtplb", "version": "1.0.0",
+                                              "hostname": "relay.example.org"}
+    me = anon.get("/api/me").json()
+    # Benutzername erst nach der Anmeldung
+    assert me["authenticated"] is False and me["password_set"] is True and me["user"] is None
+
+
+def test_me_shows_user_when_authenticated(api):
+    me = api.get("/api/me").json()
+    assert me["authenticated"] is True and me["user"] == "admin"
+
+
+def test_garbage_and_expired_cookies_are_401(app_env, anon):
+    anon.cookies.set(web.COOKIE, "garbage")
+    assert anon.get("/api/overview").status_code == 401
+    tok = auth.create_session(app_env.db)
+    app_env.db.x("UPDATE sessions SET expires=?", (int(time.time()) - 1,))
+    c2 = TestClient(app_env.app)
+    c2.cookies.set(web.COOKIE, tok)
+    assert c2.get("/api/overview").status_code == 401
+
+
+def test_mutating_requests_need_csrf_header(app_env, relay_ids):
+    bad_headers = [{}, {"X-Requested-With": "XMLHttpRequest"}, {"X-Requested-With": ""}]
+    c = TestClient(app_env.app)
+    c.cookies.set(web.COOKIE, auth.create_session(app_env.db))
+    n = 0
+    for method, path in api_routes(app_env.app):
+        if path in PUBLIC or method == "GET":
+            continue
+        for h in bad_headers:
+            r = c.request(method, concrete(path), json={}, headers=h)
+            assert r.status_code == 403, (method, path, h, r.status_code)
+            n += 1
+    assert n >= 30
+    assert len(app_env.db.relays()) == 4          # nichts wurde verändert
+    assert app_env.db.q("SELECT * FROM smtp_users") == []
+
+
+def test_get_requests_do_not_need_csrf_header(app_env):
+    c = TestClient(app_env.app)
+    c.cookies.set(web.COOKIE, auth.create_session(app_env.db))
+    assert c.get("/api/overview").status_code == 200
+
+
+def test_security_headers(api, anon):
+    r = api.get("/api/overview")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    assert r.headers["cache-control"] == "no-store"
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert anon.get("/").headers["x-frame-options"] == "DENY"
+
+
+# ---------- Login ----------
+class TestLogin:
+    def login(self, c, pw=PASSWORD, user="admin", **kw):
+        return c.post("/api/login", json={"username": user, "password": pw}, **kw)
+
+    def test_success_sets_session_cookie(self, anon, app_env):
+        r = self.login(anon)
+        assert r.status_code == 200 and r.json() == {"ok": True}
+        sc = r.headers["set-cookie"].lower()
+        assert web.COOKIE in sc and "httponly" in sc and "samesite=strict" in sc and "path=/" in sc
+        assert "secure" not in sc                      # über http
+        assert anon.get("/api/me").json()["authenticated"] is True
+        assert ("admin", "angemeldet", "testclient") in audit_actions(app_env.db)
+
+    def test_secure_flag_behind_https_proxy(self, anon):
+        r = self.login(anon, headers={"X-Forwarded-Proto": "https"})
+        assert "secure" in r.headers["set-cookie"].lower()
+
+    @pytest.mark.parametrize("user,pw", [("admin", "wrong"), ("root", PASSWORD), ("", ""), ("admin", "")])
+    def test_wrong_credentials(self, anon, app_env, user, pw):
+        r = self.login(anon, pw, user)
+        assert r.status_code == 401
+        assert web.COOKIE not in r.headers.get("set-cookie", "")
+        assert any(a[1] == "Anmeldung fehlgeschlagen" for a in audit_actions(app_env.db))
+
+    def test_missing_fields_and_non_dict(self, anon):
+        assert anon.post("/api/login", json={}).status_code == 401
+        assert anon.post("/api/login", json=["x"]).status_code == 422
+
+    def test_no_password_set_means_no_login(self, app_env, anon):
+        app_env.db.x("DELETE FROM settings WHERE key='admin_hash'")
+        assert self.login(anon, "").status_code == 401
+        assert self.login(anon, "anything").status_code == 401
+        assert anon.get("/api/me").json()["password_set"] is False
+
+    def test_lockout_after_five_failures(self, anon):
+        for _ in range(5):
+            assert self.login(anon, "wrong").status_code == 401
+        r = self.login(anon, PASSWORD)           # richtig, aber gesperrt
+        assert r.status_code == 429
+        assert anon.get("/api/me").json()["authenticated"] is False
+
+    def test_four_failures_then_success_resets_counter(self, anon):
+        for _ in range(4):
+            self.login(anon, "wrong")
+        assert self.login(anon).status_code == 200
+        for _ in range(4):
+            assert self.login(anon, "wrong").status_code == 401
+        assert self.login(anon).status_code == 200
+
+    def test_lockout_is_per_ip_with_trusted_proxy(self, app_env):
+        app_env.cfg.trusted_proxies = ["10.0.0.5"]
+        anon = client_from(app_env.app, "10.0.0.5")
+        for _ in range(5):
+            anon.post("/api/login", json={"username": "admin", "password": "x"},
+                      headers={"X-Forwarded-For": "203.0.113.1"})
+        assert anon.post("/api/login", json={"username": "admin", "password": PASSWORD},
+                         headers={"X-Forwarded-For": "203.0.113.1"}).status_code == 429
+        assert anon.post("/api/login", json={"username": "admin", "password": PASSWORD},
+                         headers={"X-Forwarded-For": "203.0.113.2"}).status_code == 200
+
+    def test_trusted_proxy_uses_last_forwarded_entry(self, app_env):
+        # Der Proxy hängt die echte Client-IP hinten an; was der Client vorne mitschickt, zählt nicht
+        app_env.cfg.trusted_proxies = ["10.0.0.5"]
+        anon = client_from(app_env.app, "10.0.0.5")
+        for i in range(5):
+            anon.post("/api/login", json={"username": "admin", "password": "x"},
+                      headers={"X-Forwarded-For": f"6.6.6.{i}, 203.0.113.1"})
+        r = anon.post("/api/login", json={"username": "admin", "password": PASSWORD},
+                      headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.1"})
+        assert r.status_code == 429
+
+    def test_forwarded_header_ignored_from_untrusted_peer(self, app_env, anon):
+        assert app_env.cfg.trusted_proxies == []
+        for i in range(5):
+            anon.post("/api/login", json={"username": "admin", "password": "x"},
+                      headers={"X-Forwarded-For": f"10.9.9.{i}"})
+        r = anon.post("/api/login", json={"username": "admin", "password": PASSWORD},
+                      headers={"X-Forwarded-For": "10.9.9.200"})
+        assert r.status_code == 429          # Spoofing von XFF umgeht die Sperre nicht
+
+    def test_trusted_proxies_accept_cidr(self, app_env):
+        app_env.cfg.trusted_proxies = ["172.18.0.0/16", "fd00::/8"]
+        for peer in ("172.18.3.4", "fd00::1", "::ffff:172.18.0.9"):
+            auth._fails.clear()
+            c = client_from(app_env.app, peer)
+            c.post("/api/login", json={"username": "admin", "password": "x"},
+                   headers={"X-Forwarded-For": "203.0.113.7"})
+            assert set(auth._fails) == {"203.0.113.7"}, peer
+
+    def test_untrusted_peer_and_bad_forwarded_value(self, app_env, caplog):
+        app_env.cfg.trusted_proxies = ["172.18.0.0/16"]
+        c = client_from(app_env.app, "172.19.0.1")           # knapp daneben
+        with caplog.at_level("WARNING", logger="smtplb.web"):
+            for _ in range(3):
+                c.post("/api/login", json={"username": "admin", "password": "x"},
+                       headers={"X-Forwarded-For": "203.0.113.7"})
+        assert set(auth._fails) == {"172.19.0.1"}
+        warnings = [r for r in caplog.records if "TRUSTED_PROXIES" in r.getMessage()]
+        assert len(warnings) == 1                                          # einmal, nicht pro Anfrage
+        auth._fails.clear()
+        c = client_from(app_env.app, "172.18.0.2")
+        c.post("/api/login", json={"username": "admin", "password": "x"},
+               headers={"X-Forwarded-For": "kein-ip%eth0"})
+        assert set(auth._fails) == {"172.18.0.2"}                          # ungültig -> Proxy-IP
+
+    def test_attempt_counted_before_verification(self, app_env, anon, monkeypatch):
+        """Parallele Fehlversuche: nie mehr als MAX_FAILS Passwortprüfungen pro IP."""
+        import threading
+        verified, gate = [], threading.Event()
+        real = auth.verify_admin
+
+        def slow(db, pw):
+            verified.append(pw)
+            gate.wait(5)
+            return real(db, pw)
+        monkeypatch.setattr(auth, "verify_admin", slow)
+        codes = []
+        ths = [threading.Thread(target=lambda: codes.append(self.login(TestClient(app_env.app), "wrong").status_code))
+               for _ in range(20)]
+        for t in ths:
+            t.start()
+        time.sleep(1.0)
+        gate.set()
+        for t in ths:
+            t.join(10)
+        assert len(verified) == auth.MAX_FAILS
+        assert sorted(codes) == [401] * 5 + [429] * 15
+
+    def test_argon2_verifications_are_bounded(self, app_env, monkeypatch):
+        import threading
+        active, peak, lock = [0], [0], threading.Lock()
+
+        class SlowPH:
+            def verify(self, h, pw):
+                with lock:
+                    active[0] += 1
+                    peak[0] = max(peak[0], active[0])
+                time.sleep(0.2)
+                with lock:
+                    active[0] -= 1
+                return False
+        monkeypatch.setattr(auth, "_ph", SlowPH())
+        ths = [threading.Thread(target=auth.verify_admin, args=(app_env.db, "x")) for _ in range(8)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join(10)
+        assert peak[0] == auth.MAX_PARALLEL_VERIFY
+
+    def test_session_has_absolute_lifetime(self, app_env, monkeypatch):
+        tok = auth.create_session(app_env.db)
+        t0 = time.time()
+        # alle 11 Stunden benutzt: gleitet weiter, aber nie über 7 Tage hinaus
+        for h in range(11, 7 * 24, 11):
+            monkeypatch.setattr(auth.time, "time", lambda h=h: t0 + h * 3600)
+            assert auth.check_session(app_env.db, tok), h
+        exp = app_env.db.one("SELECT expires, created FROM sessions")
+        assert exp["expires"] <= exp["created"] + auth.SESSION_MAX
+        monkeypatch.setattr(auth.time, "time", lambda: t0 + auth.SESSION_MAX + 1)
+        assert not auth.check_session(app_env.db, tok)
+
+    def test_logout_invalidates_session(self, api):
+        assert api.get("/api/me").json()["authenticated"] is True
+        r = api.post("/api/logout")
+        assert r.status_code == 200
+        assert TestClient(api.app).get("/api/me").json()["authenticated"] is False
+        api.cookies.clear()
+        assert api.get("/api/overview").status_code == 401
+
+    def test_logout_drops_server_side_session(self, app_env, api):
+        tok = api.cookies.get(web.COOKIE)
+        api.post("/api/logout")
+        assert not auth.check_session(app_env.db, tok)
+
+    def test_session_cookie_value_is_not_the_stored_value(self, app_env, anon):
+        self.login(anon)
+        tok = anon.cookies.get(web.COOKIE)
+        assert tok and tok not in [r["token"] for r in app_env.db.q("SELECT token FROM sessions")]
+
+
+class TestPassword:
+    def test_change(self, app_env, api):
+        r = api.post("/api/password", json={"current": PASSWORD, "new": "another-long-password"})
+        assert r.status_code == 200
+        assert api.get("/api/overview").status_code == 401           # Sitzungen weg
+        c = TestClient(app_env.app)
+        assert c.post("/api/login", json={"username": "admin", "password": PASSWORD}).status_code == 401
+        assert c.post("/api/login", json={"username": "admin", "password": "another-long-password"}).status_code == 200
+
+    def test_wrong_current(self, api):
+        r = api.post("/api/password", json={"current": "nope", "new": "another-long-password"})
+        assert r.status_code == 400
+        assert api.get("/api/overview").status_code == 200
+
+    def test_new_too_short(self, api, app_env):
+        r = api.post("/api/password", json={"current": PASSWORD, "new": "short"})
+        assert r.status_code == 400 and "10" in r.json()["detail"]
+        assert auth.verify_admin(app_env.db, PASSWORD)
+
+    def test_missing_fields(self, api):
+        assert api.post("/api/password", json={}).status_code == 400
+
+
+# ---------- Relays ----------
+class TestRelays:
+    def test_add_normalizes_and_reconciles(self, api, app_env):
+        r = api.post("/api/relays", json={"host": " MX.Example.NET ", "port": "2525", "public_ip": "2001:0db8::1"})
+        assert r.status_code == 200
+        (row,) = app_env.db.relays()
+        assert (row["host"], row["port"], row["public_ip"], row["active"]) == ("mx.example.net", 2525, "2001:db8::1", 1)
+        assert ("admin", "Relay angelegt", "mx.example.net:2525") in audit_actions(app_env.db)
+        assert app_env.postfix.applied
+        assert app_env.core.wake_dnsbl.is_set()
+
+    def test_add_defaults(self, api, app_env):
+        api.post("/api/relays", json={"host": "mx.example.net"})
+        row = app_env.db.relays()[0]
+        assert (row["port"], row["public_ip"]) == (25, "")
+
+    @pytest.mark.parametrize("host", HOSTILE_HOSTS)
+    def test_add_rejects_hostile_host(self, api, app_env, host):
+        r = api.post("/api/relays", json={"host": host})
+        assert r.status_code == 400, repr(host)
+        assert app_env.db.relays() == []
+
+    def test_add_missing_host(self, api):
+        assert api.post("/api/relays", json={}).status_code == 400
+
+    def test_add_null_host_rejected(self, api, app_env):
+        assert api.post("/api/relays", json={"host": None}).status_code == 400
+        assert app_env.db.relays() == []
+
+    @pytest.mark.parametrize("port", [0, -1, 65536, 99999, "abc", "", None, [], {}, "25; evil"])
+    def test_add_rejects_bad_port(self, api, app_env, port):
+        r = api.post("/api/relays", json={"host": "mx.example.net", "port": port})
+        assert r.status_code == 400, repr(port)
+        assert app_env.db.relays() == []
+
+    @pytest.mark.parametrize("port,ok", [(1, True), (65535, True), ("587", True)])
+    def test_add_port_bounds(self, api, port, ok):
+        assert (api.post("/api/relays", json={"host": "mx.example.net", "port": port}).status_code == 200) is ok
+
+    @pytest.mark.parametrize("ip", ["1.2.3", "1.2.3.256", "abc", "1.2.3.4/24", "1.2.3.4 ", "1.2.3.4;x", "::g"])
+    def test_add_rejects_bad_ip(self, api, app_env, ip):
+        r = api.post("/api/relays", json={"host": "mx.example.net", "public_ip": ip})
+        if ip == "1.2.3.4 ":                 # Leerraum wird abgeschnitten
+            assert r.status_code == 200
+        else:
+            assert r.status_code == 400, ip
+            assert app_env.db.relays() == []
+
+    def test_duplicate_is_409(self, api, app_env):
+        assert api.post("/api/relays", json={"host": "mx.example.net"}).status_code == 200
+        assert api.post("/api/relays", json={"host": "MX.example.net", "port": 25}).status_code == 409
+        assert api.post("/api/relays", json={"host": "mx.example.net", "port": "25"}).status_code == 409
+        assert api.post("/api/relays", json={"host": "mx.example.net", "port": 26}).status_code == 200
+        assert len(app_env.db.relays()) == 2
+
+    def test_edit(self, api, app_env, relay_ids):
+        r = api.put(f"/api/relays/{relay_ids[0]}", json={"host": "new.example.net", "port": 587, "public_ip": "8.8.8.8"})
+        assert r.status_code == 200
+        row = app_env.db.relays()[0]
+        assert (row["host"], row["port"], row["public_ip"]) == ("new.example.net", 587, "8.8.8.8")
+        assert any(a[1] == "Relay geändert" for a in audit_actions(app_env.db))
+
+    def test_edit_to_duplicate_409_keeps_row(self, api, app_env, relay_ids):
+        r = api.put(f"/api/relays/{relay_ids[0]}", json={"host": "mx2.example.net"})
+        assert r.status_code == 409
+        assert app_env.db.relays()[0]["host"] == "mx1.example.net"
+
+    def test_edit_validation_and_404(self, api, relay_ids):
+        assert api.put(f"/api/relays/{relay_ids[0]}", json={"host": "a b"}).status_code == 400
+        assert api.put("/api/relays/999", json={"host": "x.example.net"}).status_code == 404
+        assert api.put("/api/relays/abc", json={"host": "x.example.net"}).status_code == 422
+
+    def test_edit_same_values_ok(self, api, relay_ids):
+        assert api.put(f"/api/relays/{relay_ids[0]}", json={"host": "mx1.example.net", "public_ip": "198.51.100.1"}).status_code == 200
+
+    def test_delete(self, api, app_env, relay_ids):
+        app_env.core.reconcile()
+        first_active = [r["id"] for r in app_env.db.relays() if r["active"]]
+        assert api.delete(f"/api/relays/{first_active[0]}").status_code == 200
+        assert len(app_env.db.relays()) == 3
+        assert len([r for r in app_env.db.relays() if r["active"]]) == 2       # 50 % von 3 -> 2
+        assert api.delete(f"/api/relays/{first_active[0]}").status_code == 404
+        assert any(a[1] == "Relay gelöscht" for a in audit_actions(app_env.db))
+
+    def test_block_and_unblock(self, api, app_env, relay_ids):
+        app_env.core.reconcile()
+        r = api.post(f"/api/relays/{relay_ids[0]}/block", json={"reason": "  Wartung  "})
+        assert r.status_code == 200
+        row = app_env.db.relays()[0]
+        assert (row["blocked"], row["block_reason"], row["block_auto"], row["block_until"], row["active"]) == (1, "Wartung", 0, None, 0)
+        assert api.post(f"/api/relays/{relay_ids[0]}/unblock").status_code == 200
+        assert app_env.db.relays()[0]["blocked"] == 0
+        assert ("admin", "gesperrt", "mx1.example.net: Wartung") in audit_actions(app_env.db)
+
+    def test_block_null_reason_gets_default(self, api, app_env, relay_ids):
+        api.post(f"/api/relays/{relay_ids[0]}/block", json={"reason": None})
+        assert app_env.db.relays()[0]["block_reason"] == "manuell gesperrt"
+
+    def test_block_default_reason(self, api, app_env, relay_ids):
+        api.post(f"/api/relays/{relay_ids[0]}/block", json={})
+        assert app_env.db.relays()[0]["block_reason"] == "manuell gesperrt"
+        api.post(f"/api/relays/{relay_ids[1]}/block", json={"reason": "   "})
+        assert app_env.db.relays()[1]["block_reason"] == "manuell gesperrt"
+
+    def test_block_until_future(self, api, app_env, relay_ids):
+        until = int(time.time()) + 3600
+        assert api.post(f"/api/relays/{relay_ids[0]}/block", json={"until": until}).status_code == 200
+        assert app_env.db.relays()[0]["block_until"] == until
+        assert api.post(f"/api/relays/{relay_ids[1]}/block", json={"until": str(until)}).status_code == 200
+        assert app_env.db.relays()[1]["block_until"] == until
+        assert api.post(f"/api/relays/{relay_ids[2]}/block", json={"until": None}).status_code == 200
+        assert app_env.db.relays()[2]["block_until"] is None
+
+    @pytest.mark.parametrize("delta", [-1, -3600, 0])
+    def test_block_until_not_in_future_is_400(self, api, app_env, relay_ids, delta):
+        r = api.post(f"/api/relays/{relay_ids[0]}/block", json={"until": int(time.time()) + delta})
+        assert r.status_code == 400
+        assert app_env.db.relays()[0]["blocked"] == 0
+
+    @pytest.mark.parametrize("until", ["tomorrow", "", [], {}, "1e3x"])
+    def test_block_until_garbage_is_400(self, api, relay_ids, until):
+        assert api.post(f"/api/relays/{relay_ids[0]}/block", json={"until": until}).status_code == 400
+
+    def test_block_unknown_404(self, api):
+        assert api.post("/api/relays/99/block", json={}).status_code == 404
+        assert api.post("/api/relays/99/unblock").status_code == 404
+
+    def test_block_all_relays_leaves_nothing_active(self, api, app_env, relay_ids):
+        for rid in relay_ids:
+            api.post(f"/api/relays/{rid}/block", json={})
+        assert not any(r["active"] for r in app_env.db.relays())
+        assert "static:" in __import__("smtplb.postfix", fromlist=["x"]).render_main_cf(
+            app_env.cfg, app_env.postfix.last)
+
+    def test_check_endpoint(self, api, app_env, relay_ids, monkeypatch):
+        monkeypatch.setattr(health, "probe", lambda h, p, helo, timeout=10: (True, "ok", "198.51.100.77", 0))
+        assert api.post("/api/check").status_code == 200
+        assert app_env.db.relays()[0]["last_ip"] == "198.51.100.77"
+        assert app_env.core.wake_dnsbl.is_set()
+
+
+# ---------- Übersicht ----------
+class TestOverview:
+    def seed(self, db, relay_id, status, n, age=60, **kw):
+        now = int(time.time())
+        for i in range(n):
+            db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
+                 "sasl_user,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (now - age, f"Q{relay_id}{status}{i}", "a.org", "b.org", relay_id, status, "2.0.0", 0, 0, "", "",
+                  kw.get("detail", "")))
+
+    def test_empty(self, api):
+        j = api.get("/api/overview").json()
+        assert j["relays"] == [] and j["total_h1"] == 0 and j["target_active"] == 0 and j["queue"] == 0
+
+    def test_shares_sum_to_one(self, api, app_env, relay_ids):
+        app_env.core.reconcile()
+        r1, r2, r3, r4 = relay_ids
+        self.seed(app_env.db, r1, "sent", 3)
+        self.seed(app_env.db, r2, "sent", 1)
+        self.seed(app_env.db, r3, "sent", 3, age=7200)           # nur h24
+        self.seed(app_env.db, r4, "deferred", 5)                 # zählt nicht in die Verteilung
+        self.seed(app_env.db, 0, "sent", 50)                     # unbekanntes Relay zählt nicht
+        j = api.get("/api/overview").json()
+        by = {r["id"]: r for r in j["relays"]}
+        assert j["total_h1"] == 4 and j["total_h24"] == 7
+        assert by[r1]["share_h1"] == pytest.approx(0.75) and by[r2]["share_h1"] == pytest.approx(0.25)
+        assert sum(r["share_h1"] for r in j["relays"]) == pytest.approx(1)
+        assert sum(r["share_h24"] for r in j["relays"]) == pytest.approx(1)
+        assert by[r3]["share_h1"] == 0 and by[r3]["share_h24"] == pytest.approx(3 / 7)
+        assert by[r4]["h1"] == {"deferred": 5}
+        assert by[r1]["h24"] == {"sent": 3}
+
+    def test_shares_zero_without_sent(self, api, app_env, relay_ids):
+        self.seed(app_env.db, relay_ids[0], "deferred", 2)
+        j = api.get("/api/overview").json()
+        assert all(r["share_h1"] == 0 and r["share_h24"] == 0 for r in j["relays"])
+
+    def test_states_target_and_extras(self, api, app_env, relay_ids, postfix):
+        postfix.queue_count_value = 7
+        app_env.core.reconcile()
+        app_env.core.block(relay_ids[0], "admin", "x")
+        app_env.db.x("UPDATE relays SET healthy=0, health_msg='refused' WHERE id=?", (relay_ids[3],))
+        app_env.core.reconcile()
+        self.seed(app_env.db, 0, "rejected", 2)
+        self.seed(app_env.db, 0, "rejected", 1, age=3 * 86400)
+        j = api.get("/api/overview").json()
+        states = {r["id"]: r["state"] for r in j["relays"]}
+        assert states[relay_ids[0]] == "blocked" and states[relay_ids[3]] == "down"
+        assert set(states.values()) <= {"blocked", "down", "active", "standby"}
+        assert sum(1 for s in states.values() if s == "active") == 2
+        assert j["queue"] == 7 and j["target_active"] == 2 and j["active_percent"] == 50
+        assert j["rejected_h24"] == 2 and j["dnsbl_enabled"] is True
+        blocked = next(r for r in j["relays"] if r["state"] == "blocked")
+        assert blocked["block_reason"] == "x" and blocked["block_auto"] is False
+
+    def test_last_error(self, api, app_env, relay_ids):
+        self.seed(app_env.db, relay_ids[0], "sent", 1)
+        j = api.get("/api/overview").json()
+        assert j["relays"][0]["last_error"] is None
+        self.seed(app_env.db, relay_ids[0], "bounced", 1, detail="550 nope")
+        j = api.get("/api/overview").json()
+        assert j["relays"][0]["last_error"]["detail"] == "550 nope"
+
+    def test_label_for_nondefault_port(self, api, app_env):
+        add_relay(app_env.db, "mx.example.net", 2525)
+        assert api.get("/api/overview").json()["relays"][0]["label"] == "mx.example.net:2525"
+
+
+# ---------- Statistik ----------
+def berlin(y, mo, d, h=0, mi=0):
+    """Lokale Zeit Europe/Berlin (per POSIX-TZ gesetzt) -> Epoch."""
+    return int(time.mktime((y, mo, d, h, mi, 0, 0, 0, -1)))
+
+
+@pytest.fixture
+def berlin_tz(monkeypatch):
+    monkeypatch.setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def freeze(monkeypatch, now):
+    monkeypatch.setattr(web, "time", types.SimpleNamespace(time=lambda: now, localtime=time.localtime,
+                                                           mktime=time.mktime))
+
+
+def agg(db, hour, status="sent", count=1, relay=1, sender="a.org", rcpt="b.org", bytes_=0):
+    db.x("INSERT INTO agg_hour VALUES(?,?,?,?,?,?,?)", (hour, relay, sender, rcpt, status, count, bytes_))
+
+
+def bucket(j, t):
+    return next(b for b in j["timeline"] if b["t"] == t)
+
+
+class TestStats:
+    NOW = calendar.timegm((2024, 5, 15, 12, 30, 0))          # 14:30 CEST
+
+    @pytest.fixture(autouse=True)
+    def clock(self, berlin_tz, monkeypatch):
+        freeze(monkeypatch, self.NOW)
+
+    @pytest.mark.parametrize("rng,n,bucket_kind", [("24h", 24, "hour"), ("7d", 168, "hour"),
+                                                   ("30d", 30, "day"), ("90d", 90, "day")])
+    def test_bucket_counts(self, api, rng, n, bucket_kind):
+        j = api.get("/api/stats", params={"range": rng}).json()
+        assert j["range"] == rng and j["bucket"] == bucket_kind and len(j["timeline"]) == n
+        ts = [b["t"] for b in j["timeline"]]
+        assert ts == sorted(set(ts)) and j["since"] == ts[0]
+        assert all(set(b) == {"t", "sent", "deferred", "bounced", "rejected"} for b in j["timeline"])
+        assert j["totals"] == {"sent": 0, "deferred": 0, "bounced": 0, "rejected": 0, "bytes": 0}
+
+    def test_default_range_is_24h(self, api):
+        assert len(api.get("/api/stats").json()["timeline"]) == 24
+
+    @pytest.mark.parametrize("rng", ["1h", "", "365d", "24H", "7 d"])
+    def test_invalid_range(self, api, rng):
+        assert api.get("/api/stats", params={"range": rng}).status_code == 400
+
+    def test_hourly_buckets_align_to_full_hours_and_cover_now(self, api):
+        j = api.get("/api/stats", params={"range": "24h"}).json()
+        ts = [b["t"] for b in j["timeline"]]
+        assert all(t % 3600 == 0 for t in ts)
+        assert ts[-1] == self.NOW - self.NOW % 3600          # aktuelle Stunde ist der letzte Eimer
+        assert all(b - a == 3600 for a, b in zip(ts, ts[1:]))
+        assert j["until"] == ts[-1] + 3600
+
+    def test_hourly_totals_and_bucket_assignment(self, api, app_env):
+        cur = self.NOW - self.NOW % 3600
+        agg(app_env.db, cur, "sent", 5, bytes_=1000)
+        agg(app_env.db, cur, "sent", 2, relay=2, sender="c.org", bytes_=500)
+        agg(app_env.db, cur, "deferred", 3)
+        agg(app_env.db, cur - 3600, "bounced", 4)
+        agg(app_env.db, cur - 3600, "rejected", 1, relay=0)
+        first = cur - 23 * 3600
+        agg(app_env.db, first, "sent", 7)
+        agg(app_env.db, first - 3600, "sent", 100)           # außerhalb -> ignoriert
+        j = api.get("/api/stats", params={"range": "24h"}).json()
+        assert bucket(j, cur)["sent"] == 7 and bucket(j, cur)["deferred"] == 3
+        assert bucket(j, cur - 3600)["bounced"] == 4 and bucket(j, cur - 3600)["rejected"] == 1
+        assert bucket(j, first)["sent"] == 7
+        assert j["timeline"][0]["t"] == first
+        assert j["totals"] == {"sent": 14, "deferred": 3, "bounced": 4, "rejected": 1, "bytes": 1500}
+        assert sum(b["sent"] for b in j["timeline"]) == j["totals"]["sent"]
+
+    def test_7d_hourly(self, api, app_env):
+        cur = self.NOW - self.NOW % 3600
+        agg(app_env.db, cur - 6 * 86400 - 3600 * 12, "sent", 9)    # innerhalb der 168 h
+        agg(app_env.db, cur - 8 * 86400, "sent", 50)                # außerhalb
+        j = api.get("/api/stats", params={"range": "7d"}).json()
+        assert j["totals"]["sent"] == 9 and len(j["timeline"]) == 168
+
+    def test_daily_bucket_boundaries_use_local_midnight(self, api, app_env):
+        today0 = berlin(2024, 5, 15)
+        yday0 = berlin(2024, 5, 14)
+        agg(app_env.db, today0, "sent", 2)               # 00:00 lokal heute -> heute
+        agg(app_env.db, today0 - 3600, "sent", 3)        # 23:00 gestern -> gestern
+        agg(app_env.db, today0 + 13 * 3600, "sent", 1)   # 13:00 heute -> heute
+        agg(app_env.db, yday0, "deferred", 4)            # genau gestern 00:00
+        j = api.get("/api/stats", params={"range": "30d"}).json()
+        assert j["bucket"] == "day"
+        assert j["timeline"][-1]["t"] == today0 and j["timeline"][-2]["t"] == yday0
+        assert bucket(j, today0)["sent"] == 3
+        assert bucket(j, yday0)["sent"] == 3 and bucket(j, yday0)["deferred"] == 4
+        assert j["until"] == berlin(2024, 5, 16)
+        assert j["since"] == berlin(2024, 4, 16)
+        assert j["totals"]["sent"] == 6
+
+    def test_daily_first_bucket_and_cutoff(self, api, app_env):
+        first = berlin(2024, 4, 16)
+        agg(app_env.db, first, "sent", 1)
+        agg(app_env.db, first - 3600, "sent", 99)         # Tag davor: raus
+        j = api.get("/api/stats", params={"range": "30d"}).json()
+        assert bucket(j, first)["sent"] == 1 and j["totals"]["sent"] == 1
+
+    def test_90d_daily(self, api, app_env):
+        agg(app_env.db, berlin(2024, 2, 17, 5), "sent", 4)       # 88 Tage zurück -> erster/zweiter Eimer
+        j = api.get("/api/stats", params={"range": "90d"}).json()
+        assert len(j["timeline"]) == 90 and j["totals"]["sent"] == 4
+        assert sum(b["sent"] for b in j["timeline"]) == 4
+        assert j["timeline"][0]["t"] == berlin(2024, 2, 16)
+        assert bucket(j, berlin(2024, 2, 17))["sent"] == 4
+
+    def test_daily_across_dst_change(self, api, app_env, monkeypatch):
+        now = calendar.timegm((2024, 4, 5, 10, 0, 0))
+        freeze(monkeypatch, now)
+        d_before, d_switch, d_after = berlin(2024, 3, 30), berlin(2024, 3, 31), berlin(2024, 4, 1)
+        assert d_after - d_switch == 23 * 3600                       # Sommerzeit-Tag ist 23 h lang
+        agg(app_env.db, d_switch, "sent", 1)                         # 00:00 lokal
+        agg(app_env.db, d_switch + 22 * 3600, "sent", 2)             # 22:00 lokal (letzte Stunde des Tages)
+        agg(app_env.db, d_after, "sent", 4)
+        agg(app_env.db, d_switch - 3600, "sent", 8)                  # 23:00 am 30.3.
+        j = api.get("/api/stats", params={"range": "30d"}).json()
+        assert len(j["timeline"]) == 30
+        assert len({b["t"] for b in j["timeline"]}) == 30
+        assert bucket(j, d_switch)["sent"] == 3 and bucket(j, d_after)["sent"] == 4
+        assert bucket(j, d_before)["sent"] == 8
+
+    def test_relay_filter(self, api, app_env):
+        cur = self.NOW - self.NOW % 3600
+        agg(app_env.db, cur, "sent", 5, relay=1, bytes_=10)
+        agg(app_env.db, cur, "sent", 2, relay=2, bytes_=20)
+        j = api.get("/api/stats", params={"range": "24h", "relay": 2}).json()
+        assert j["totals"]["sent"] == 2 and j["totals"]["bytes"] == 20
+        assert j["relays"] == [] and j["clients"] == []
+        assert bucket(j, cur)["sent"] == 2
+        j0 = api.get("/api/stats", params={"range": "24h", "relay": 0}).json()
+        assert j0["totals"]["sent"] == 0
+        assert api.get("/api/stats", params={"relay": "x"}).status_code == 422
+
+    def test_top_lists_relays_clients(self, api, app_env):
+        cur = self.NOW - self.NOW % 3600
+        add_relay(app_env.db, "mx1.example.net")                      # id 1
+        agg(app_env.db, cur, "sent", 5, relay=1, sender="s1.org", rcpt="r1.org")
+        agg(app_env.db, cur, "deferred", 1, relay=1, sender="s1.org", rcpt="r1.org")
+        agg(app_env.db, cur, "sent", 9, relay=77, sender="s2.org", rcpt="r1.org")   # gelöschtes Relay
+        agg(app_env.db, cur, "rejected", 3, relay=0, sender="s3.org", rcpt="r3.org")
+        app_env.db.x("INSERT INTO agg_client VALUES(?,?,?,?,?)", (cur, "10.0.0.1", "alice", "sent", 4))
+        app_env.db.x("INSERT INTO agg_client VALUES(?,?,?,?,?)", (cur, "10.0.0.1", "bob", "sent", 2))
+        app_env.db.x("INSERT INTO agg_client VALUES(?,?,?,?,?)", (cur, "10.0.0.2", "", "rejected", 7))
+        app_env.db.x("INSERT INTO agg_client VALUES(?,?,?,?,?)", (cur - 100 * 86400, "old", "", "sent", 99))
+        j = api.get("/api/stats", params={"range": "24h"}).json()
+        assert [s["name"] for s in j["senders"]] == ["s2.org", "s1.org", "s3.org"]
+        assert j["senders"][1] == {"name": "s1.org", "sent": 5, "deferred": 1, "bounced": 0, "rejected": 0, "total": 6}
+        assert j["recipients"][0]["name"] == "r1.org" and j["recipients"][0]["total"] == 15
+        rel = {r["id"]: r for r in j["relays"]}
+        assert set(rel) == {1, 77}                                    # Relay 0 (abgelehnt) nicht dabei
+        assert rel[1]["name"] == "mx1.example.net" and rel[77]["name"] == "gelöschtes Relay"
+        assert rel[1]["sent"] == 5 and rel[1]["total"] == 6
+        cl = {(c["name"], c["sasl_user"]): c for c in j["clients"]}
+        assert set(cl) == {("10.0.0.1", "alice"), ("10.0.0.1", "bob"), ("10.0.0.2", "")}
+        assert cl[("10.0.0.2", "")]["rejected"] == 7
+        assert j["clients"][0]["name"] == "10.0.0.2"                  # absteigend nach total
+
+    def test_top_lists_limited_to_15(self, api, app_env):
+        cur = self.NOW - self.NOW % 3600
+        for i in range(20):
+            agg(app_env.db, cur, "sent", i + 1, sender=f"s{i:02d}.org")
+        j = api.get("/api/stats", params={"range": "24h"}).json()
+        assert len(j["senders"]) == 15 and j["senders"][0]["name"] == "s19.org"
+
+    def test_unknown_status_ignored_in_timeline(self, api, app_env):
+        cur = self.NOW - self.NOW % 3600
+        agg(app_env.db, cur, "weird", 5)
+        j = api.get("/api/stats", params={"range": "24h"}).json()
+        assert j["totals"]["sent"] == 0 and bucket(j, cur) == {"t": cur, "sent": 0, "deferred": 0, "bounced": 0, "rejected": 0}
+
+
+# ---------- Zustellungen ----------
+class TestDeliveries:
+    @pytest.fixture
+    def rows(self, app_env):
+        db = app_env.db
+        add_relay(db, "mx1.example.net")        # id 1
+        add_relay(db, "mx2.example.net", 2525)  # id 2
+        now = int(time.time())
+        data = [
+            ("Q000001", "abc.example", "gmail.com", 1, "sent", "192.0.2.1", "alice@x.org"),
+            ("Q000002", "axc.example", "gmx.de", 2, "deferred", "192.0.2.2", ""),
+            ("Q000003", "a_c.example", "web.de", 1, "bounced", "192.0.2.3", "bob"),
+            ("Q000004", "evil.org", "100%.example", 0, "rejected", "192.0.2.4", ""),
+            ("Q000005", "Upper.Example", "gmail.com", 2, "sent", "192.0.2.5", ""),
+        ]
+        for i, (qid, s, r, rid, st, cl, sasl) in enumerate(data):
+            db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
+                 "sasl_user,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (now - i, qid, s, r, rid, st, "2.0.0", 0, 0, cl, sasl, ""))
+        return app_env
+
+    def qids(self, api, **params):
+        r = api.get("/api/deliveries", params=params)
+        assert r.status_code == 200, r.text
+        return [i["qid"] for i in r.json()["items"]]
+
+    def test_newest_first_and_relay_names(self, api, rows):
+        j = api.get("/api/deliveries").json()
+        assert [i["qid"] for i in j["items"]] == ["Q000005", "Q000004", "Q000003", "Q000002", "Q000001"]
+        names = {i["qid"]: i["relay"] for i in j["items"]}
+        assert names == {"Q000001": "mx1.example.net", "Q000002": "mx2.example.net:2525", "Q000003": "mx1.example.net",
+                         "Q000004": "", "Q000005": "mx2.example.net:2525"}
+        assert j["detail_retention_days"] == 14
+
+    @pytest.mark.parametrize("status,want", [
+        ("sent", {"Q000001", "Q000005"}), ("deferred", {"Q000002"}), ("bounced", {"Q000003"}),
+        ("rejected", {"Q000004"}), ("problems", {"Q000002", "Q000003", "Q000004"}),
+        ("", {"Q000001", "Q000002", "Q000003", "Q000004", "Q000005"}),
+        ("bogus", {"Q000001", "Q000002", "Q000003", "Q000004", "Q000005"}),
+    ])
+    def test_status_filter(self, api, rows, status, want):
+        assert set(self.qids(api, status=status)) == want
+
+    def test_relay_filter(self, api, rows):
+        assert set(self.qids(api, relay=1)) == {"Q000001", "Q000003"}
+        assert set(self.qids(api, relay=0)) == {"Q000004"}
+        assert self.qids(api, relay=99) == []
+
+    def test_combined_filters(self, api, rows):
+        assert self.qids(api, relay=1, status="sent") == ["Q000001"]
+        assert self.qids(api, status="problems", q="web.de") == ["Q000003"]
+
+    @pytest.mark.parametrize("q,want", [
+        ("gmail", {"Q000001", "Q000005"}), ("GMAIL", {"Q000001", "Q000005"}), ("  gmx  ", {"Q000002"}),
+        ("192.0.2.3", {"Q000003"}), ("bob", {"Q000003"}), ("alice@x", {"Q000001"}), ("q000004", {"Q000004"}),
+        ("upper", {"Q000005"}), ("nomatch", set()),
+    ])
+    def test_search_fields(self, api, rows, q, want):
+        assert set(self.qids(api, q=q)) == want
+
+    def test_percent_and_underscore_are_not_wildcards(self, api, rows):
+        # '_' / '%' werden escaped: sie matchen nur sich selbst
+        assert self.qids(api, q="a_c") == ["Q000003"]  # nur die Zeile mit literalem '_' (nicht abc/axc)
+        assert self.qids(api, q="a%c") == []
+        assert self.qids(api, q="g_ail") == []
+        assert self.qids(api, q="g%l.com") == []
+        assert self.qids(api, q="ab_") == []
+        assert self.qids(api, q="_xc") == []
+        assert self.qids(api, q="a\\c") == []
+
+    def test_wildcard_only_query_matches_only_literals(self, api, rows):
+        assert self.qids(api, q="%") == ["Q000004"]     # Empfängerdomain "100%.example"
+        assert self.qids(api, q="_") == ["Q000003"]     # Absenderdomain "a_c.example"
+        for q in ("%%", "__", "%_%", "\\"):
+            assert self.qids(api, q=q) == [], q
+
+    def test_sql_injection_attempts_are_inert(self, api, rows):
+        for q in ["'; DROP TABLE deliveries;--", "\" OR 1=1 --", "x' OR '1'='1", "\\"]:
+            r = api.get("/api/deliveries", params={"q": q})
+            assert r.status_code == 200 and r.json()["items"] == []
+        assert api.get("/api/deliveries").json()["items"]
+
+    def test_limit_clamped(self, api, rows):
+        assert len(self.qids(api, limit=2)) == 2
+        assert len(self.qids(api, limit=0)) == 1
+        assert len(self.qids(api, limit=-5)) == 1
+        assert len(self.qids(api, limit=10**9)) == 5
+        assert api.get("/api/deliveries", params={"limit": "x"}).status_code == 422
+
+    def test_limit_upper_bound(self, api, app_env):
+        db = app_env.db
+        with db.tx():
+            for i in range(1100):
+                db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
+                     "sasl_user,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (i, f"Q{i}", "a", "b", 0, "sent", "", 0, 0, "", "", ""))
+        assert len(api.get("/api/deliveries", params={"limit": 5000}).json()["items"]) == 1000
+
+
+# ---------- Queue / Audit ----------
+def test_queue(api, postfix):
+    postfix.queue_count_value = 3
+    assert api.get("/api/queue").json() == {"count": 3, "items": []}
+
+
+def test_queue_flush(api, app_env, postfix):
+    assert api.post("/api/queue/flush").status_code == 200
+    assert postfix.flushed == 1
+    assert any(a[1] == "Warteschlange angestoßen" for a in audit_actions(app_env.db))
+
+
+def test_audit_list_and_limit(api, app_env):
+    for i in range(5):
+        app_env.db.audit("t", f"a{i}")
+    items = api.get("/api/audit", params={"limit": 3}).json()["items"]
+    assert [i["action"] for i in items] == ["a4", "a3", "a2"]
+    assert len(api.get("/api/audit", params={"limit": 0}).json()["items"]) == 1
+    assert len(api.get("/api/audit", params={"limit": 10**6}).json()["items"]) == 5
+
+
+# ---------- Einstellungen ----------
+class TestSettings:
+    def test_get(self, api, app_env):
+        j = api.get("/api/settings").json()
+        assert j["active_percent"] == 50 and j["dnsbl_enabled"] == 1 and j["retention_days"] == 90
+        assert "zen.spamhaus.org" in j["dnsbl_zones"].split()
+        assert j["spamhaus_dqs_key_set"] is False
+        assert j["mynetworks"] == app_env.cfg.mynetworks
+        assert (j["smtp_port"], j["submission_port"]) == (25, 587)
+        assert set(INT_SETTINGS) <= set(j)
+
+    @pytest.mark.parametrize("key", sorted(INT_SETTINGS))
+    def test_bounds(self, api, app_env, key):
+        lo, hi = INT_SETTINGS[key]
+        assert api.put("/api/settings", json={key: lo}).status_code == 200
+        assert app_env.db.get_int(key) == lo
+        assert api.put("/api/settings", json={key: hi}).status_code == 200
+        assert app_env.db.get_int(key) == hi
+        for bad in (lo - 1, hi + 1):
+            r = api.put("/api/settings", json={key: bad})
+            assert r.status_code == 400 and key in r.json()["detail"]
+            assert app_env.db.get_int(key) == hi              # unverändert
+        for garbage in ("abc", None, [], "1.5x", ""):
+            assert api.put("/api/settings", json={key: garbage}).status_code == 400, garbage
+
+    def test_bad_value_rejects_whole_request_atomically_enough(self, api, app_env):
+        r = api.put("/api/settings", json={"active_percent": 75, "retention_days": 0})
+        assert r.status_code == 400
+        # Reihenfolge der Validierung: active_percent wurde schon geschrieben oder nicht – beides darf nicht
+        # zu einem ungültigen Wert führen
+        assert 1 <= app_env.db.get_int("retention_days") <= 3650
+
+    def test_numeric_strings_accepted(self, api, app_env):
+        assert api.put("/api/settings", json={"active_percent": "75"}).status_code == 200
+        assert app_env.db.get_int("active_percent") == 75
+
+    def test_percent_change_reconciles_and_audits(self, api, app_env, relay_ids):
+        app_env.core.reconcile()
+        assert sum(r["active"] for r in app_env.db.relays()) == 2
+        api.put("/api/settings", json={"active_percent": 100})
+        assert sum(r["active"] for r in app_env.db.relays()) == 4
+        assert ("admin", "Einstellungen geändert", "active_percent=100") in audit_actions(app_env.db)
+        api.put("/api/settings", json={"active_percent": 25})
+        assert sum(r["active"] for r in app_env.db.relays()) == 1
+        assert app_env.core.wake_dnsbl.is_set()
+
+    def test_noop_change_not_audited(self, api, app_env):
+        n = len(audit_actions(app_env.db))
+        api.put("/api/settings", json={"active_percent": 50})
+        assert len(audit_actions(app_env.db)) == n
+
+    def test_unknown_keys_ignored(self, api, app_env):
+        assert api.put("/api/settings", json={"admin_hash": "x", "relays_seeded": "x", "foo": 1}).status_code == 200
+        assert app_env.db.get("admin_hash") != "x"
+        assert auth.verify_admin(app_env.db, PASSWORD)
+
+    def test_zones_normalised(self, api, app_env):
+        assert api.put("/api/settings", json={"dnsbl_zones": " A.test, b.test\nc.test "}).status_code == 200
+        assert app_env.db.get("dnsbl_zones") == "a.test b.test c.test"
+        assert api.get("/api/settings").json()["dnsbl_zones"] == "a.test b.test c.test"
+
+    @pytest.mark.parametrize("zones", ["bad!zone", "a.test {x}", "-a.test", "a..b$", "zone.test;evil", "ä.test"])
+    def test_invalid_zones_rejected(self, api, app_env, zones):
+        before = app_env.db.get("dnsbl_zones")
+        r = api.put("/api/settings", json={"dnsbl_zones": zones})
+        assert r.status_code == 400
+        assert app_env.db.get("dnsbl_zones") == before
+
+    def test_zones_can_be_emptied(self, api, app_env):
+        assert api.put("/api/settings", json={"dnsbl_zones": ""}).status_code == 200
+        assert app_env.db.get("dnsbl_zones") == ""
+
+    def test_spamhaus_zone_is_a_normal_zone(self, api, app_env):
+        assert api.put("/api/settings", json={"dnsbl_zones": "zen.spamhaus.org dbl.spamhaus.org"}).status_code == 200
+        assert dnsbl.zones_from_settings(app_env.db)[0] == ("zen.spamhaus.org", "zen.spamhaus.org")
+
+    def test_dqs_key_set_never_echoed(self, api, app_env):
+        key = "abcdefghij0123456789"
+        assert api.put("/api/settings", json={"spamhaus_dqs_key": f" {key.upper()} "}).status_code == 200
+        assert app_env.db.get("spamhaus_dqs_key") == key
+        j = api.get("/api/settings").json()
+        assert j["spamhaus_dqs_key_set"] is True and key not in json.dumps(j)
+        assert key not in json.dumps(api.get("/api/audit").json())
+        assert any(a[2] == "spamhaus_dqs_key gesetzt" for a in audit_actions(app_env.db))
+        assert api.put("/api/settings", json={"spamhaus_dqs_key": ""}).status_code == 200
+        assert api.get("/api/settings").json()["spamhaus_dqs_key_set"] is False
+        assert any(a[2] == "spamhaus_dqs_key entfernt" for a in audit_actions(app_env.db))
+
+    @pytest.mark.parametrize("key", ["short", "x" * 65, "abc.def.ghi.jkl", "abc def ghi jkl", "a" * 10 + "\n"])
+    def test_invalid_dqs_key(self, api, app_env, key):
+        r = api.put("/api/settings", json={"spamhaus_dqs_key": key})
+        if key.endswith("\n"):        # strip() entfernt den Zeilenumbruch -> gültig
+            assert r.status_code == 200
+        else:
+            assert r.status_code == 400 and app_env.db.get("spamhaus_dqs_key") == ""
+
+    def test_non_dict_body(self, api):
+        assert api.put("/api/settings", json=[1]).status_code == 422
+
+    def test_null_zones_rejected_or_ignored(self, api, app_env):
+        api.put("/api/settings", json={"dnsbl_zones": None})
+        assert "none" not in app_env.db.get("dnsbl_zones").split()
+
+
+# ---------- SMTP-Benutzer ----------
+class TestSmtpUsers:
+    PW = "twelve-chars-pw"
+
+    def test_create_list_delete(self, api, app_env):
+        assert api.post("/api/smtp-users", json={"username": "Alice@Example.com", "password": self.PW}).status_code == 200
+        items = api.get("/api/smtp-users").json()["items"]
+        assert [i["username"] for i in items] == ["alice@example.com"]
+        assert set(items[0]) == {"username", "created"}                 # kein Hash in der Antwort
+        h = app_env.db.one("SELECT hash FROM smtp_users")["hash"]
+        assert re.fullmatch(r"\{ARGON2ID\}\$argon2id\$v=19\$m=19456,t=2,p=1\$\S+", h) and self.PW not in h
+        content = open(app_env.cfg.passwd_file).read()
+        assert content == f"alice@example.com:{h}\n"
+        assert stat.S_IMODE(os.stat(app_env.cfg.passwd_file).st_mode) & 0o007 == 0
+        assert ("admin", "SMTP-Benutzer angelegt", "alice@example.com") in audit_actions(app_env.db)
+        assert api.delete("/api/smtp-users/alice@example.com").status_code == 200
+        assert open(app_env.cfg.passwd_file).read() == ""
+        assert api.delete("/api/smtp-users/alice@example.com").status_code == 404
+
+    def test_update_changes_hash_and_audit_text(self, api, app_env):
+        api.post("/api/smtp-users", json={"username": "bob", "password": self.PW})
+        h1 = app_env.db.one("SELECT hash FROM smtp_users")["hash"]
+        api.post("/api/smtp-users", json={"username": "bob", "password": "another-twelve-pw"})
+        rows = app_env.db.q("SELECT hash FROM smtp_users")
+        assert len(rows) == 1 and rows[0]["hash"] != h1
+        assert ("admin", "SMTP-Benutzer geändert", "bob") in audit_actions(app_env.db)
+
+    @pytest.mark.parametrize("name", ["", " ", "a b", "a:b", "a/b", "-a", ".a", "@a", "a\nb", "a" * 65, "ä", "a;b", "a,b",
+                                      "a{b}", "a$b", "a#b", "a'b", "a\"b", "a\\b", "a%b", "a*b"])
+    def test_invalid_usernames(self, api, app_env, name):
+        r = api.post("/api/smtp-users", json={"username": name, "password": self.PW})
+        assert r.status_code == 400, repr(name)
+        assert app_env.db.q("SELECT * FROM smtp_users") == []
+
+    @pytest.mark.parametrize("name", ["a", "a.b_c-d+e@f.org", "0abc", "a" * 64])
+    def test_valid_usernames(self, api, name):
+        assert api.post("/api/smtp-users", json={"username": name, "password": self.PW}).status_code == 200
+
+    @pytest.mark.parametrize("pw,ok", [("x" * 11, False), ("x" * 12, True), ("", False), ("äöü" * 3, False), ("äöü" * 4, True)])
+    def test_password_length(self, api, pw, ok):
+        r = api.post("/api/smtp-users", json={"username": "u", "password": pw})
+        assert (r.status_code == 200) is ok
+        assert ok or r.status_code == 400
+
+    def test_username_can_never_inject_into_passwd_file(self, api, app_env):
+        api.post("/api/smtp-users", json={"username": "evil:{PLAIN}x\nroot", "password": self.PW})
+        api.post("/api/smtp-users", json={"username": "ok", "password": self.PW})
+        lines = open(app_env.cfg.passwd_file).read().splitlines()
+        assert len(lines) == 1 and lines[0].startswith("ok:{ARGON2ID}$argon2id$")
+
+    def test_null_username_rejected(self, api, app_env):
+        r = api.post("/api/smtp-users", json={"username": None, "password": self.PW})
+        assert r.status_code == 400 and app_env.db.q("SELECT * FROM smtp_users") == []
+
+    def test_delete_unknown_404_and_missing_fields(self, api):
+        assert api.delete("/api/smtp-users/nobody").status_code == 404
+        assert api.post("/api/smtp-users", json={}).status_code == 400
+
+
+# ---------- Statische Dateien ----------
+def test_index_served_without_login(anon):
+    r = anon.get("/")
+    assert r.status_code == 200 and "dashboard" in r.text
+    assert r.headers["cache-control"] == "no-cache"
+
+
+def test_static_served_and_no_traversal(app_env, anon):
+    assert anon.get("/static/app.js").status_code == 200
+    (app_env.static.parent / "secret.txt").write_text("geheim")
+    for p in ("/static/../secret.txt", "/static/%2e%2e/secret.txt", "/static/..%2fsecret.txt"):
+        r = anon.get(p)
+        assert r.status_code in (400, 404) and "geheim" not in r.text, p
+
+
+def test_docs_and_openapi_disabled(anon):
+    for p in ("/docs", "/redoc", "/openapi.json"):
+        assert anon.get(p).status_code == 404
+
+
+# ---------- Robustheit gegen absurde Zahlen ----------
+class TestHugeNumbers:
+    @pytest.fixture
+    def tolerant(self, app_env, api):
+        c = TestClient(app_env.app, raise_server_exceptions=False)
+        c.cookies.update(api.cookies)
+        c.headers.update(HDR)
+        return c
+
+    @pytest.mark.parametrize("until", [10**20, 10**18])
+    def test_block_until_absurdly_far_in_future(self, tolerant, app_env, relay_ids, until):
+        r = tolerant.post(f"/api/relays/{relay_ids[0]}/block", json={"until": until})
+        assert r.status_code in (200, 400)
+        if r.status_code == 400:
+            assert app_env.db.relays()[0]["blocked"] == 0
+
+    def test_huge_relay_filter(self, tolerant):
+        assert tolerant.get("/api/stats", params={"relay": 10**20}).status_code < 500
+        assert tolerant.get("/api/deliveries", params={"relay": 10**20}).status_code < 500
+
+    @pytest.mark.parametrize("raw", ["1e999", "-1e999"])
+    def test_infinite_json_numbers_are_400_not_500(self, tolerant, app_env, relay_ids, raw):
+        # json.loads("1e999") -> inf; int(inf) -> OverflowError
+        hdr = {"Content-Type": "application/json"}
+        r = tolerant.post("/api/relays", content=f'{{"host": "mx9.example.net", "port": {raw}}}', headers=hdr)
+        assert r.status_code == 400
+        r = tolerant.post(f"/api/relays/{relay_ids[0]}/block", content=f'{{"until": {raw}}}', headers=hdr)
+        assert r.status_code == 400 and app_env.db.relays()[0]["blocked"] == 0
+        r = tolerant.put("/api/settings", content=f'{{"active_percent": {raw}}}', headers=hdr)
+        assert r.status_code == 400 and app_env.db.get("active_percent") == "50"
+
+
+# ---------- Größe des Request-Bodys ----------
+class TestBodyLimit:
+    def test_content_length_over_limit_is_413_without_reading(self, anon):
+        r = anon.post("/api/login", content=b"x" * (web.MAX_BODY + 1),
+                      headers={"Content-Type": "application/json"})
+        assert r.status_code == 413
+        assert r.json()["detail"] == "Anfrage zu groß"
+
+    def test_chunked_body_counted(self, anon):
+        def gen():
+            for _ in range(100):
+                yield b"x" * 4096                    # 400 KiB ohne Content-Length
+        r = anon.post("/api/login", content=gen(), headers={"Content-Type": "application/json"})
+        assert r.status_code == 413
+
+    def test_bogus_content_length(self, anon):
+        r = anon.post("/api/login", content=b"{}", headers={"Content-Type": "application/json",
+                                                            "Content-Length": "abc"})
+        assert r.status_code in (400, 413)
+
+    def test_normal_requests_unaffected(self, api, anon):
+        body = {"username": "admin", "password": PASSWORD, "pad": "y" * 60000}
+        assert anon.post("/api/login", json=body).status_code == 200
+        assert api.get("/api/overview").status_code == 200
+        r = api.post("/api/relays", json={"host": "mx.example.net"})
+        assert r.status_code == 200 and r.headers["x-frame-options"] == "DENY"
+
+
+# ---------- Relays: Erreichbarkeit unbekannt bis zur ersten Prüfung ----------
+class TestRelayProbing:
+    def test_new_relay_starts_unhealthy_and_is_probed(self, api, app_env):
+        api.post("/api/relays", json={"host": "tpyo.example.net"})
+        r = app_env.db.relays()[0]
+        assert r["healthy"] == 0 and r["health_ts"] is None
+        assert app_env.probed == [r["id"]]
+        st = api.get("/api/overview").json()["relays"][0]
+        assert st["state"] == "down" and st["healthy"] is False
+
+    def test_edit_host_resets_health_and_size_and_probes(self, api, app_env, relay_ids):
+        app_env.db.x("UPDATE relays SET healthy=1, health_fails=1, health_oks=9, health_msg='ok', health_ts=5, "
+                     "size_limit=1000, dnsbl_listed='[\"z1\"]', dnsbl_ignore='[\"z1\"]' WHERE id=?", (relay_ids[0],))
+        api.put(f"/api/relays/{relay_ids[0]}", json={"host": "mx1.example.net", "public_ip": "198.51.100.1"})
+        r = app_env.db.relays()[0]                           # nichts Wesentliches geändert
+        assert (r["healthy"], r["health_oks"], r["size_limit"], r["dnsbl_ignore"]) == (1, 9, 1000, ["z1"])
+        assert app_env.probed == []
+        api.put(f"/api/relays/{relay_ids[0]}", json={"host": "mx1.example.net", "port": 2525,
+                                                     "public_ip": "198.51.100.1"})
+        r = app_env.db.relays()[0]
+        assert (r["healthy"], r["health_fails"], r["health_oks"], r["health_msg"], r["health_ts"],
+                r["size_limit"]) == (0, 0, 0, "", None, 0)
+        assert r["dnsbl_listed"] == ["z1"]                   # gleicher Host und IP
+        assert app_env.probed == [relay_ids[0]]
+        api.put(f"/api/relays/{relay_ids[0]}", json={"host": "other.example.net", "port": 2525})
+        r = app_env.db.relays()[0]
+        assert r["dnsbl_listed"] == [] and r["dnsbl_ignore"] == []
+        assert app_env.probed == [relay_ids[0]] * 2
+
+    def test_probe_soon_runs_check_health_for_that_relay(self, app_env, relay_ids, monkeypatch):
+        import threading
+        seen, done = [], threading.Event()
+
+        def fake(host, port, helo, timeout=10.0, deadline=None):
+            seen.append(host)
+            done.set()
+            return True, "ok", "192.0.2.9", 2048
+        monkeypatch.setattr(health, "probe", fake)
+        app_env.db.x("UPDATE relays SET healthy=0 WHERE id=?", (relay_ids[1],))
+        create_app(app_env.cfg, app_env.db, app_env.core).state.probe_soon(relay_ids[1])
+        assert done.wait(5)
+        for _ in range(50):
+            if app_env.db.relays()[1]["healthy"]:
+                break
+            time.sleep(0.05)
+        r = app_env.db.relays()[1]
+        assert seen == ["mx2.example.net"] and r["healthy"] == 1 and r["size_limit"] == 2048
+
+    @pytest.mark.parametrize("ip", ["fe80::1%eth0", "fe80::1%1", "192.0.2.1%x"])
+    def test_zone_ids_rejected(self, api, app_env, ip):
+        assert api.post("/api/relays", json={"host": "mx.example.net", "public_ip": ip}).status_code == 400
+        assert app_env.db.relays() == []
+
+
+class TestOverviewNotices:
+    def test_in_use_and_notice_for_fallback(self, api, app_env, relay_ids):
+        db = app_env.db
+        db.x("UPDATE relays SET health_ts=1")
+        app_env.core.reconcile()
+        for rid in relay_ids[:2]:
+            app_env.core.block(rid, "system", "Blacklist: z1", auto=True)
+        app_env.core.block(relay_ids[2], "admin", "Wartung")
+        db.x("UPDATE relays SET healthy=0 WHERE id=?", (relay_ids[3],))
+        app_env.core.reconcile()
+        rel = {r["id"]: r for r in api.get("/api/overview").json()["relays"]}
+        a, b, m, d = (rel[i] for i in relay_ids)
+        assert a["state"] == b["state"] == "blocked" and a["in_use"] and b["in_use"]
+        assert a["notice"] == "aktiv trotz Sperre – kein anderes Relay erreichbar"
+        assert not m["in_use"] and m["notice"] == ""
+        assert d["state"] == "down" and not d["in_use"] and d["notice"] == ""
+        # das letzte freie Relay kommt zurück: die gesperrten werden wieder abgelöst
+        db.x("UPDATE relays SET healthy=1 WHERE id=?", (relay_ids[3],))
+        app_env.core.reconcile()
+        rel = {r["id"]: r for r in api.get("/api/overview").json()["relays"]}
+        assert [rel[i]["in_use"] for i in relay_ids] == [False, False, False, True]
+
+    def test_down_but_in_use_distinguished_from_idle_down(self, api, app_env, relay_ids):
+        app_env.db.x("UPDATE relays SET healthy=0")
+        app_env.core.reconcile()
+        rel = api.get("/api/overview").json()["relays"]
+        assert [r["state"] for r in rel] == ["down"] * 4
+        assert [r["in_use"] for r in rel] == [True, True, False, False]
+        assert rel[0]["notice"].startswith("nicht erreichbar, wird aber weiter benutzt")
+        assert rel[2]["notice"] == ""
+
+    def test_size_and_queue_fields(self, api, app_env, relay_ids, postfix):
+        app_env.db.x("UPDATE relays SET size_limit=10485760 WHERE id=?", (relay_ids[0],))
+        app_env.core.reconcile()
+        postfix.queue_count_value = None                     # Spool nicht lesbar
+        j = api.get("/api/overview").json()
+        assert j["relays"][0]["size_limit"] == 10485760
+        assert j["message_size_limit"] == 10485760 and j["message_size_limit_config"] == 52428800
+        assert j["queue"] is None
+
+
+def test_overview_queries_use_indexes(app_env):
+    db = app_env.db
+    plan1 = " ".join(r["detail"] for r in db.q(
+        "EXPLAIN QUERY PLAN SELECT relay_id, status, COUNT(*) c FROM deliveries "
+        "INDEXED BY deliveries_ts_rs WHERE ts>=? GROUP BY relay_id, status", (0,)))
+    assert "SEARCH deliveries USING COVERING INDEX deliveries_ts_rs (ts>?)" in plan1
+    src = open(web.__file__).read()                         # genau diese Abfragen benutzt overview()
+    assert '"INDEXED BY deliveries_ts_rs WHERE ts>=? GROUP BY relay_id, status"' in src
+    assert "WHERE relay_id=? AND status!='sent' \"\n" in src
+    plan2 = " ".join(r["detail"] for r in db.q(
+        "EXPLAIN QUERY PLAN SELECT ts, detail FROM deliveries WHERE relay_id=? AND status!='sent' "
+        "ORDER BY id DESC LIMIT 1", (1,)))
+    assert "deliveries_relay_err" in plan2 and "TEMP B-TREE" not in plan2
+
+
+def test_queue_error_passed_through(api, postfix, monkeypatch):
+    monkeypatch.setattr(postfix, "queue", lambda limit=200: {"count": None, "items": [], "error": "kaputt"})
+    assert api.get("/api/queue").json() == {"count": None, "items": [], "error": "kaputt"}
+
+
+class TestRelayTls:
+    def test_default_and_change(self, api, app_env, relay_ids, postfix):
+        assert api.get("/api/settings").json()["relay_tls"] == "may"
+        assert api.put("/api/settings", json={"relay_tls": "encrypt"}).status_code == 200
+        assert app_env.db.get("relay_tls") == "encrypt" and postfix.tls[-1] == "encrypt"
+        assert ("admin", "Einstellungen geändert", "relay_tls=encrypt") in audit_actions(app_env.db)
+        assert api.get("/api/settings").json()["relay_tls"] == "encrypt"
+        api.put("/api/settings", json={"relay_tls": "verify"})
+        assert postfix.tls[-1] == "verify"
+
+    @pytest.mark.parametrize("v", ["secure", "none", "", None, 1, "MAY"])
+    def test_invalid(self, api, app_env, v):
+        assert api.put("/api/settings", json={"relay_tls": v}).status_code == 400
+        assert app_env.db.get("relay_tls") == "may"
+
+
+def test_manual_unblock_via_api_sets_override(api, app_env, relay_ids):
+    app_env.db.x("UPDATE relays SET dnsbl_listed='[\"z1.test\"]' WHERE id=?", (relay_ids[0],))
+    app_env.core.block(relay_ids[0], "system", "Blacklist: z1.test", auto=True)
+    api.post(f"/api/relays/{relay_ids[0]}/unblock")
+    r = app_env.db.relays()[0]
+    assert r["blocked"] == 0 and r["dnsbl_ignore"] == ["z1.test"]
+    assert api.get("/api/overview").json()["relays"][0]["dnsbl_ignore"] == ["z1.test"]
