@@ -404,10 +404,11 @@ def main():
     check("retry:" in transport(), f"ohne Relay: {transport()}")
     time.sleep(2)
     base = counts()
+    q0 = queue_count()  # evtl. liegt noch eine Mail aus einem früheren Schritt in der Queue
     ok, out = send(3, "queued")
     check(ok, f"Mails ohne Relay trotzdem angenommen ({out})")
-    q = wait_for(lambda: (n := queue_count()) >= 3 and n, 20, "Mails in der Warteschlange")
-    check(q == 3, f"3 Mails zurückgestellt (Queue: {q})")
+    q = wait_for(lambda: (n := queue_count()) >= q0 + 3 and n, 20, "Mails in der Warteschlange")
+    check(q == q0 + 3, f"3 Mails zurückgestellt (Queue: {q}, vorher {q0})")
     check(sum(counts().values()) == sum(base.values()), "nichts zugestellt")
 
     log("Container neu starten (docker stop/start)")
@@ -418,11 +419,11 @@ def main():
     if not wait_for(lambda: _healthy(), 60, "API nach Neustart"):
         fatal("Container kommt nach Neustart nicht hoch")
     api("POST", "/api/login", {"username": "admin", "password": PW})
-    check(queue_count() == 3, "Warteschlange hat den Neustart überstanden")
+    check(queue_count() == q, "Warteschlange hat den Neustart überstanden")
     for i in ids[:2]:
         api("POST", f"/api/relays/{i}/unblock")
     got = wait_delivered(base, 3, timeout=60)
-    check(sum(got.values()) == 3, f"zurückgestellte Mails nach Freigabe zugestellt: {got}")
+    check(sum(got.values()) in (3, 3 + q0), f"zurückgestellte Mails nach Freigabe zugestellt: {got}")
     check(wait_for(lambda: queue_count() == 0, 30, "leere Queue") is not None, "Queue leer")
 
     # 10b) Unsauberer Stopp (docker kill): Container muss wieder starten (alte PID-Dateien)
