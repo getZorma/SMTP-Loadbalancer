@@ -587,6 +587,25 @@ def main():
     check(sum(got.values()) in (3, 3 + q0), f"zurückgestellte Mails nach Freigabe zugestellt: {got}")
     check(wait_for(lambda: queue_count() == 0, 30, "leere Queue") is not None, "Queue leer")
 
+    # 10a2) Benachrichtigung bei Relay-Wechsel
+    api("PUT", "/api/settings", {"notify_email": "admin@notify-test.example"})
+    api("POST", "/api/notify/test")
+
+    def notified():
+        return [(p, m) for p, s in ctl("GET", "/counts").items() for m in s["mails"]
+                if "admin@notify-test.example" in m]
+    check(wait_for(lambda: len(notified()) == 1, 30, "Testmail"), f"Testmail zugestellt: {notified()}")
+    time.sleep(6)       # Notifier hat den aktuellen Stand übernommen
+    ctl("POST", "/reset")
+    gone = active_ports(overview())[0]
+    api("POST", f"/api/relays/{relay_by_port(overview())[gone]['id']}/block", {"reason": "Benachrichtigungstest"})
+    api("POST", f"/api/relays/{ids[2]}/unblock")
+    check(wait_for(lambda: notified(), 60, "Benachrichtigung"), f"Relay-Wechsel gemeldet: {notified()}")
+    check(all("notify@neu.test.example" in m[0] for _, m in notified()), "Absender notify@<Hostname>")
+    time.sleep(8)
+    check(len(notified()) == 1 and int(notified()[0][0]) != gone, "genau eine Mail, nicht über das gesperrte Relay")
+    api("PUT", "/api/settings", {"notify_email": ""})
+
     # 10b) Unsauberer Stopp (docker kill): Container muss wieder starten (alte PID-Dateien)
     api("POST", "/api/smtp-users", {"username": "kunde2", "password": "noch-ein-geheimes-pw"})
     log("docker kill + docker start")

@@ -2187,6 +2187,8 @@
         if (!ctx.alive) return;
         settings = st;
         if (parts.includes("server")) renderServer(serverWarning);
+        const snd = secSettings.querySelector(".notify-sender");
+        if (snd) snd.textContent = st.notify_sender;      // Hostname im Tab „Server“ geändert
         if (parts.includes("rest")) renderSettings();
       } catch (e) {
         if (!ctx.alive || e.status === 401) return;
@@ -2363,6 +2365,21 @@
       tlsInputs.forEach((i) => i.addEventListener("change", () => { tlsWarn.hidden = tlsValue() === "may"; }));
       const rd = numField("retention_days", "Statistik aufbewahren", "Tage", 1, 3650, "Stündliche Summen für Diagramme und Ranglisten.");
       const dd = numField("detail_retention_days", "Einzelne Zustellungen aufbewahren", "Tage", 1, 365, "Detailzeilen unter „Zustellungen“ inkl. SMTP-Antwort.");
+      const mailTo = h("input", { type: "email", name: "notify_email", value: st.notify_email || "", maxlength: "254",
+        autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "z. B. admin@example.com" });
+      const senderEl = h("span", { class: "notify-sender", text: st.notify_sender });
+      const testBtn = h("button", { type: "button", class: "btn", text: "Testmail senden" });
+      const syncTest = () => { testBtn.disabled = !st.notify_email || mailTo.value.trim() !== st.notify_email; };
+      mailTo.addEventListener("input", syncTest);
+      syncTest();
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        try {
+          const r = await api("POST", "/api/notify/test");
+          toast("ok", "Testmail eingeliefert", `An ${r.to}. Ob sie angekommen ist, zeigt das Postfach bzw. „Zustellungen“.`);
+        } catch (e) { toastErr("Testmail nicht verschickt", e); }
+        syncTest();
+      });
       const syncDis = () => { for (const f of [ab.inp, th.inp, iv.inp, zones, key]) f.disabled = !en.inp.checked; };
       en.inp.addEventListener("change", syncDis);
       syncDis();
@@ -2383,6 +2400,12 @@
               key,
               h("span", { class: "hint", text: "Nur nötig, wenn Spamhaus die direkten Anfragen dieses Servers nicht beantwortet (Spamhaus antwortet z. B. nicht über große öffentliche DNS-Resolver oder bei hohem Volumen). Gilt nur für eingetragene Spamhaus-Zonen. Den kostenlosen Key gibt es nach Registrierung beim Spamhaus Data Query Service. Ein gespeicherter Key wird nicht wieder angezeigt." }),
               st.spamhaus_dqs_key_set ? h("label", { class: "check" }, keyRemove, h("span", null, h("strong", { text: "Hinterlegten Key entfernen" }))) : null))),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Benachrichtigung" }, h("h2", { class: "legend-title", text: "Benachrichtigung per E-Mail" }),
+          h("div", { class: "form-grid" },
+            h("label", { class: "field span-all" }, h("span", { text: "E-Mail bei Relay-Wechsel an" }), mailTo,
+              h("span", { class: "hint", text: `Sobald andere Relays aktiv werden, z. B. wegen einer Blacklist, eines Ausfalls oder einer Sperre. Leer lassen für keine Benachrichtigung. ` },
+                "Absender ist ", senderEl, ": Der SPF-Eintrag dieses Hostnamens sollte die IPs der Relays erlauben, sonst landet die Mail leicht im Spam.")),
+            h("div", { class: "span-all" }, testBtn))),
         h("div", { class: "fieldset", role: "radiogroup", "aria-label": "Verschlüsselung zu den Relays" }, h("h2", { class: "legend-title", text: "Verschlüsselung zu den Relays (TLS)" }),
           h("div", { class: "form-grid" },
             TLS.map(([v, label, hint], i) => h("label", { class: "check span-all" }, tlsInputs[i],
@@ -2408,6 +2431,7 @@
         }
         for (const f of [en, ab]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
         if (tlsValue() !== tlsNow) body.relay_tls = tlsValue();
+        if (mailTo.value.trim() !== (st.notify_email || "")) body.notify_email = mailTo.value.trim();
         const z = splitList(zones.value).join(" ").toLowerCase();
         if (z !== splitList(st.dnsbl_zones).join(" ")) body.dnsbl_zones = z;
         if (keyRemove.checked) body.spamhaus_dqs_key = "";
@@ -2429,7 +2453,8 @@
         });
         if (!ex) refocusSave("pruefung");
         else if (ex.status !== 401) {
-          err.show(ex.message, ex.message.startsWith("Ungültige Blacklist-Zone") ? zones : ex.message.startsWith("Spamhaus-DQS-Key") ? key : null);
+          err.show(ex.message, ex.message.startsWith("Ungültige Blacklist-Zone") ? zones : ex.message.startsWith("Spamhaus-DQS-Key") ? key
+            : ex.message.startsWith("Benachrichtigungsadresse") ? mailTo : null);
         }
       });
 
@@ -2633,6 +2658,7 @@
     const ACT = {
       "gesperrt": "lock", "freigegeben": "unlock", "nicht erreichbar": "warn", "wieder erreichbar": "ok",
       "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause",
+      "Benachrichtigung verschickt": "mail", "Testmail verschickt": "mail",
     };
     function render() {
       const q = state.q.toLowerCase();

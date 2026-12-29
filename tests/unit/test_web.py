@@ -1700,3 +1700,28 @@ class TestStatsAddresses:
     @pytest.mark.parametrize("bad", [{"kind": "x"}, {"range": "1h"}, {"domain": ""}, {"domain": "a" * 256}])
     def test_invalid(self, api, bad):
         assert self.get(api, **bad).status_code == 400
+
+
+class TestNotify:
+    def test_setting_roundtrip_and_validation(self, api, app_env):
+        assert api.put("/api/settings", json={"notify_email": " admin@example.com "}).status_code == 200
+        j = api.get("/api/settings").json()
+        assert (j["notify_email"], j["notify_sender"]) == ("admin@example.com", "notify@relay.example.org")
+        assert api.put("/api/settings", json={"notify_email": "a@b.de, c@d.de"}).status_code == 400
+        assert app_env.db.get("notify_email") == "admin@example.com"
+        assert api.put("/api/settings", json={"notify_email": ""}).status_code == 200
+        assert app_env.db.get("notify_email") == ""
+
+    def test_testmail(self, api, anon, app_env, monkeypatch):
+        sent = []
+        monkeypatch.setattr(web.notify, "send_test", lambda cfg, to: sent.append(to))
+        assert anon.post("/api/notify/test", headers=HDR).status_code == 401
+        assert api.post("/api/notify/test").status_code == 400
+        app_env.db.set("notify_email", "admin@example.com")
+        assert api.post("/api/notify/test").json() == {"ok": True, "to": "admin@example.com"}
+        assert sent == ["admin@example.com"]
+
+        def fail(cfg, to):
+            raise ConnectionRefusedError("nein")
+        monkeypatch.setattr(web.notify, "send_test", fail)
+        assert api.post("/api/notify/test").status_code == 502

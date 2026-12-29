@@ -312,6 +312,15 @@ Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernam
 
 **Zählweise.** "Zugestellt" und "unzustellbar" zählen je Empfänger. "Zurückgestellt" zählt zurückgestellte Zustellversuche: Jeder erneute Versuch derselben Mail wird wieder gezählt (eine Mail, die viermal scheitert und dann ankommt, ergibt vier zurückgestellte Versuche und eine Zustellung). Eine Mail, die bis zum Ende der Frist (5 Tage) nicht zugestellt werden konnte, zählt einmal als unzustellbar. Das Volumen zählt jede Mail einmal, auch bei mehreren Empfängern. Abgelehnte Einlieferungen zählen in der Statistik nicht unter den vom Client behaupteten Domains; Gründe und Clients zeigt die Ansicht "Abgelehnt".
 
+### Benachrichtigung bei Relay-Wechsel
+
+Unter Einstellungen, Tab "Verteilung & Prüfungen", "Benachrichtigung per E-Mail" trägst du eine Empfängeradresse ein (leer = keine Mails). Sobald sich ändert, welche Relays aktiv sind, geht eine Mail dorthin: welches Relay herausgefallen ist und warum (Blacklist mit Namen der Liste, nicht erreichbar, Sperre im Dashboard, gelöscht), welches nachgerückt ist und der Stand aller Relays. "Testmail senden" prüft den Weg.
+
+- Absender ist `notify@<Hostname>` mit dem Hostnamen aus dem Tab "Server". Der SPF-Eintrag dieses Hostnamens sollte die öffentlichen IPs der Relays erlauben, sonst kann der Empfänger die Mail ablehnen oder als Spam einsortieren.
+- Die Mail geht etwa 15 bis 20 Sekunden nach dem Wechsel raus; mehrere Wechsel in dieser Zeit ergeben eine Mail. Auch Wechsel durch eine manuelle Sperre oder einen geänderten Anteil aktiver Relays werden gemeldet.
+- Sie läuft über die eigenen, dann aktiven Relays und erscheint deshalb in Statistik und Zustellungen. Ist kein Relay verfügbar, wartet sie in der Warteschlange und kommt erst danach an. Einen Totalausfall muss deshalb eine externe Überwachung melden.
+- Keine Mail gibt es, wenn ein Reserve-Relay gelistet wird oder ausfällt oder wenn das letzte verfügbare Relay trotz Listung aktiv bleibt, denn dann wechselt nichts.
+
 ### Abgelehnte Einlieferungen
 
 Die Ansicht "Abgelehnt" zeigt für 24 Stunden, 7, 30 oder 90 Tage, was der Loadbalancer auf Port 25 und 587 abgewiesen hat und warum: Summen je Grund, zeitlicher Verlauf, die Clients mit den meisten Ablehnungen und die einzelnen Einträge. Filter: Grund, Port und Client (Klick auf die IP), dazu eine Suche in Client-IP, Login, Domains und Antworttext. Die Filter gelten für die einzelnen Einträge, Summen und Verlauf zeigen immer alles.

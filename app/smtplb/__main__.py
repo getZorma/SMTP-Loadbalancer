@@ -11,6 +11,7 @@ from . import __version__, auth, config, dovecot, settings
 from .core import Core, label
 from .db import DB
 from .logparse import Tailer
+from .notify import Notifier
 from .postfix import Postfix
 from .resolver import Resolver
 
@@ -113,7 +114,8 @@ def run():
             dove.supervise(core.stop_event)
 
         tailer = Tailer(cfg.log_file, db, core.stop_event)
-        for fn in (core.health_loop, core.dnsbl_loop, core.maintenance_loop, tailer.run, watchdog,
+        notifier = Notifier(cfg, db, core.stop_event)
+        for fn in (core.health_loop, core.dnsbl_loop, core.maintenance_loop, tailer.run, notifier.run, watchdog,
                    resolver_loop, dovecot_loop):
             threading.Thread(target=fn, daemon=True, name=fn.__name__).start()
 

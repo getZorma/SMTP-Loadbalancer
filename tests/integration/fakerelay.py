@@ -62,6 +62,7 @@ class SMTPHandler(socketserver.StreamRequestHandler):
                 with LOCK:
                     STATE[port]["count"] += 1
                     STATE[port]["rcpts"] += rcpts
+                    STATE[port]["mails"].append([mail_from, *rcpts])
                 self.send("250 ok queued")
             elif verb == "RSET":
                 rcpts = []
@@ -121,7 +122,7 @@ class Control(BaseHTTPRequestHandler):
         if parts == ["reset"]:
             with LOCK:
                 for s in STATE.values():
-                    s["count"], s["rcpts"] = 0, []
+                    s["count"], s["rcpts"], s["mails"] = 0, [], []
             return self.reply({"ok": True})
         if len(parts) == 3 and parts[0] == "mode" and int(parts[1]) in STATE \
                 and parts[2] in ("accept", "down", "close", "tempfail"):
@@ -144,7 +145,7 @@ def main():
         host, _, p = spec.rpartition(":")
         p = int(p)
         HOSTS[p] = host or a.host
-        STATE[p] = {"count": 0, "rcpts": [], "mode": "accept"}
+        STATE[p] = {"count": 0, "rcpts": [], "mails": [], "mode": "accept"}
         listen(HOSTS[p], p)
     ctl = ThreadingHTTPServer(("127.0.0.1", a.control), Control)
     print("fakerelay bereit", flush=True)

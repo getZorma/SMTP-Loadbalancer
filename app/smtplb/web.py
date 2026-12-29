@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import smtplib
 import sqlite3
 import threading
 import time
@@ -13,7 +14,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth, dnsbl, dovecot, settings
+from . import __version__, auth, dnsbl, dovecot, notify, settings
 from .logparse import CLIENT_BUCKETS, REASONS, SERVICES
 from .config import parse_ip, valid_host
 from .core import label
@@ -622,6 +623,7 @@ def create_app(cfg, db, core) -> FastAPI:
     def settings_get(who: str = Depends(user)):
         out = {k: db.get_int(k) for k in INT_SETTINGS}
         out["dnsbl_zones"] = db.get("dnsbl_zones")
+        out["notify_email"], out["notify_sender"] = db.get("notify_email"), notify.sender(cfg)
         for k, allowed in CHOICE_SETTINGS.items():
             v = db.get(k)
             out[k] = v if v in allowed else allowed[0]
@@ -670,6 +672,11 @@ def create_app(cfg, db, core) -> FastAPI:
                 if v not in allowed:
                     raise HTTPException(400, f"{k}: erlaubt ist {', '.join(allowed)}")
                 plain[k] = v
+        if "notify_email" in body:
+            try:
+                plain["notify_email"] = notify.parse_address(body["notify_email"])
+            except ValueError as e:
+                raise HTTPException(400, str(e))
         if "dnsbl_zones" in body:
             zones = [z for z in re.split(r"[,\s]+", str(body["dnsbl_zones"] or "").lower()) if z]
             bad = [z for z in zones if not dnsbl.ZONE_RE.match(z)]
@@ -721,6 +728,18 @@ def create_app(cfg, db, core) -> FastAPI:
         core.wake_dnsbl.set()
         warning = next((proxy_warning(request, a, b) for k, a, b in diffs if k == "trusted_proxies"), None)
         return {"ok": True, "warning": warning} if warning else {"ok": True}
+
+    @app.post("/api/notify/test")
+    def notify_test(who: str = Depends(user)):
+        to = db.get("notify_email")
+        if not to:
+            raise HTTPException(400, "Es ist keine Benachrichtigungsadresse gespeichert")
+        try:
+            notify.send_test(cfg, to)
+        except (OSError, smtplib.SMTPException) as e:
+            raise HTTPException(502, f"Testmail nicht angenommen: {e}")
+        db.audit(who, "Testmail verschickt", f"an {to}")
+        return {"ok": True, "to": to}
 
     # ---------- SMTP-Benutzer (Port 587) ----------
     @app.get("/api/smtp-users")

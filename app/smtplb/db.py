@@ -86,6 +86,7 @@ DEFAULT_SETTINGS = {
     "retention_days": "90",
     "detail_retention_days": "14",
     "relay_tls": "may",
+    "notify_email": "",
 }
 
 # Spalten, die nach Version 1.0 dazukamen (bestehende Datenbanken werden ergänzt)
