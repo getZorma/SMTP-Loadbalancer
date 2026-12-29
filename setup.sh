@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-SETUP_VERSION="1.0.0"
+SETUP_VERSION="1.1.0"
 
 GITHUB_REPO="getZorma/SMTP-Loadbalancer"
 DEFAULT_IMAGE="ghcr.io/getzorma/smtp-loadbalancer:latest"
@@ -28,7 +28,7 @@ BACKUP_KEEP=14
 # Schlüssel der .env: "NAME|Standardwert|Kommentar"
 ENV_KEYS=(
   "MAIL_HOSTNAME||Vollqualifizierter Hostname (FQDN), mit dem sich der Loadbalancer per SMTP meldet"
-  "RELAYS||Start-Liste der Relays, kommagetrennt: host[:port][=öffentliche_IP] (danach im Dashboard verwalten)"
+  "RELAYS||Optionale Start-Liste der Relays (host[:port][=öffentliche_IP], kommagetrennt). Wirkt nur beim ersten Start; verwaltet werden die Relays im Dashboard"
   "MYNETWORKS||Netze (CIDR, komma-/leerzeichengetrennt), die über SMTP_PORT ohne Anmeldung senden dürfen"
   "SMTP_PORT|25|SMTP-Port ohne Anmeldung (nur für MYNETWORKS)"
   "SUBMISSION_PORT|587|Submission-Port (STARTTLS + Anmeldung)"
@@ -46,7 +46,7 @@ ENV_KEYS=(
   "SMTPLB_BRANCH|main|Branch, aus dem sich setup.sh aktualisiert"
 )
 # Diese Schlüssel werden bei der Installation abgefragt und bei Updates nicht ergänzt.
-PROMPTED_KEYS=" MAIL_HOSTNAME RELAYS MYNETWORKS "
+PROMPTED_KEYS=" MAIL_HOSTNAME RELAYS MYNETWORKS HTTP_BIND "
 # Nur diese Schlüssel gelangen in den Container (explizite environment-Liste in der
 # docker-compose.yml, siehe config.py). GITHUB_TOKEN, SMTPLB_* bleiben auf dem Host.
 RUNTIME_KEYS=(
@@ -351,6 +351,8 @@ v_networks() {
 }
 
 # Validierung der übrigen .env-Werte (aus Umgebungsvariablen bei der Installation)
+v_bind() { v_key HTTP_BIND "$1"; }
+
 v_key() {
   local k=$1 v=$2
   NORMALIZED=$v
@@ -821,9 +823,21 @@ print_summary() {
   info "  Submission:  Port $(cfg SUBMISSION_PORT 587) – STARTTLS + Anmeldung (Benutzer im Dashboard anlegen)"
   info "  Daten:       $DIR/data   Konfiguration: $DIR/.env"
   head1 "Wichtig:"
-  info "  1. Alle Relays (${relays//,/, }) müssen die IP dieses Servers ($ip) whitelisten."
-  info "  2. Port $port ist unverschlüsseltes HTTP und gehört hinter den Reverse-Proxy (Caddy)."
-  info "     Per Firewall nur für die Proxy-IP freigeben und TRUSTED_PROXIES in .env auf diese IP setzen."
+  if [[ -n $relays ]]; then
+    info "  1. Alle Relays (${relays//,/, }) müssen die IP dieses Servers ($ip) whitelisten."
+  else
+    info "  1. Noch keine Relays: im Dashboard unter Einstellungen anlegen. Bis dahin werden Mails"
+    info "     angenommen und zurückgestellt. Die Relays müssen die IP dieses Servers ($ip) whitelisten."
+  fi
+  case $bind in
+    0.0.0.0 | "::" | "[::]" | "")
+      info "  2. Port $port ist unverschlüsseltes HTTP und gehört hinter den Reverse-Proxy (Caddy)."
+      info "     Per Firewall nur für die Proxy-IP freigeben und TRUSTED_PROXIES in .env auf diese IP setzen."
+      info "     Nur lokal erreichbar machen: HTTP_BIND=127.0.0.1 in .env, dann ./setup.sh restart" ;;
+    *)
+      info "  2. Das Dashboard (unverschlüsseltes HTTP) hört nur auf $bind. Für andere Adressen:"
+      info "     HTTP_BIND in .env ändern, dann ./setup.sh restart" ;;
+  esac
   info "  3. Updates: ./setup.sh update    Sicherung: ./setup.sh backup    Hilfe: ./setup.sh help"
 }
 
@@ -856,14 +870,20 @@ cmd_install() {
     local def_host
     def_host=$(hostname -f 2>/dev/null || uname -n)
     ask MAIL_HOSTNAME "Hostname (FQDN) dieses Loadbalancers" "${def_host,,}" v_hostname 0
-    if is_tty && [[ -z ${RELAYS:-} ]]; then
-      info "Relays: kommagetrennt, Format host[:port][=öffentliche_IP], z. B. mx1.example.com,mx2.example.com:2525"
+    if is_tty && [[ -z ${RELAYS+x} ]]; then
+      info "Relays (optional): kommagetrennt, Format host[:port][=öffentliche_IP], z. B. mx1.example.com,mx2.example.com:2525"
+      info "Leer lassen, um die Relays später im Dashboard unter Einstellungen anzulegen."
     fi
-    ask RELAYS "Relays" "" v_relays 0
+    ask RELAYS "Relays" "" v_relays 1
     if is_tty && [[ -z ${MYNETWORKS+x} ]]; then
       info "Netze, die über Port ${VALUES[SMTP_PORT]} ohne Anmeldung senden dürfen (CIDR, kommagetrennt; leer = nur mit Anmeldung)"
     fi
     ask MYNETWORKS "Erlaubte Netze" "" v_networks 1
+    if is_tty && [[ -z ${HTTP_BIND+x} ]]; then
+      info "Dashboard-Adresse: 0.0.0.0 = von außen erreichbar (Reverse-Proxy auf anderem Server),"
+      info "127.0.0.1 = nur lokal (Reverse-Proxy auf diesem Server oder SSH-Tunnel)"
+    fi
+    ask HTTP_BIND "Dashboard hört auf" "0.0.0.0" v_bind 0
     read_password
     write_env
     ok ".env angelegt (nur für den Besitzer lesbar)."

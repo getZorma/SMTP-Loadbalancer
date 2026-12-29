@@ -123,7 +123,7 @@ Das Token wird in `.env` gespeichert (Datei nur für den Besitzer lesbar, Rechte
 
 Die Relays aus `RELAYS` werden nur beim allerersten Start in die Datenbank übernommen. Danach verwaltest du sie im Dashboard. Eine spätere Änderung von `RELAYS` in `.env` hat keine Wirkung.
 
-Ohne Terminal (Automatisierung) gehen alle Werte als Umgebungsvariablen. Alle Schlüssel aus der Tabelle unter [Konfiguration](#konfiguration-env) werden übernommen und geprüft, zusätzlich `ADMIN_PASSWORD`. Ohne Terminal ist `RELAYS` Pflicht, `ADMIN_PASSWORD` ebenfalls. `MAIL_HOSTNAME` ist Pflicht, wenn `hostname -f` keinen FQDN liefert. `MYNETWORKS` darf leer bleiben.
+Ohne Terminal (Automatisierung) gehen alle Werte als Umgebungsvariablen. Alle Schlüssel aus der Tabelle unter [Konfiguration](#konfiguration-env) werden übernommen und geprüft, zusätzlich `ADMIN_PASSWORD`. Ohne Terminal ist `ADMIN_PASSWORD` Pflicht. `RELAYS` darf leer bleiben, die Relays legst du dann im Dashboard unter Einstellungen an. `MAIL_HOSTNAME` ist Pflicht, wenn `hostname -f` keinen FQDN liefert. `MYNETWORKS` darf leer bleiben.
 
 ```bash
 read -rs ADMIN_PASSWORD; export ADMIN_PASSWORD
@@ -173,12 +173,12 @@ Gehört `data/` dem Container (root) und läuft `setup.sh` nicht als root, lösc
 | Schlüssel | Standard | Bedeutung |
 |---|---|---|
 | `MAIL_HOSTNAME` | (wird abgefragt) | FQDN des Loadbalancers (SMTP-Banner, HELO, Zertifikat). |
-| `RELAYS` | (wird abgefragt) | Start-Liste `host[:port][=öffentliche_IP]`, kommagetrennt. Wirkt nur beim ersten Start, danach Dashboard. |
+| `RELAYS` | leer | Optionale Start-Liste `host[:port][=öffentliche_IP]`, kommagetrennt. Wirkt nur beim ersten Start, danach Dashboard. |
 | `MYNETWORKS` | leer | Netze (CIDR, komma- oder leerzeichengetrennt), die auf `SMTP_PORT` ohne Anmeldung senden dürfen. `127.0.0.0/8` und `::1` sind immer erlaubt. Netze größer als `/8` (IPv4) bzw. `/32` (IPv6) werden abgelehnt (praktisch ein offenes Relay); der Container startet dann nicht, `setup.sh` lehnt den Wert schon vorher ab. |
 | `SMTP_PORT` | `25` | Port ohne Anmeldung. |
 | `SUBMISSION_PORT` | `587` | Port mit STARTTLS und Anmeldung. |
 | `HTTP_PORT` | `8443` | Dashboard, unverschlüsseltes HTTP. |
-| `HTTP_BIND` | `0.0.0.0` | Adresse für das Dashboard. `127.0.0.1`, wenn der Proxy auf demselben Server läuft. |
+| `HTTP_BIND` | `0.0.0.0` (wird abgefragt) | Adresse, auf der das Dashboard hört. `127.0.0.1` = nur lokal erreichbar (Proxy auf demselben Server oder SSH-Tunnel). Ändern: Wert in `.env` setzen, dann `./setup.sh restart`. |
 | `DNS_PORT` | `5335` | Port des eingebauten DNS-Resolvers (nur 127.0.0.1). |
 | `TRUSTED_PROXIES` | `127.0.0.1,::1` | IPs oder Netze (CIDR, z. B. `172.18.0.0/16`) des Reverse-Proxys. Nur von dort wird `X-Forwarded-For` ausgewertet (Client-IP für die Login-Bremse und das Protokoll). |
 | `MESSAGE_SIZE_LIMIT` | `52428800` | Maximale Mailgröße in Bytes (50 MB). Kündigt ein Relay per EHLO ein kleineres Limit an (`SIZE`), gilt das kleinere (siehe [Grenzen](#grenzen)). |
