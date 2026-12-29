@@ -67,6 +67,7 @@
     refresh: ["M20 12a8 8 0 1 1-2.4-5.7", "M20 4.5v5h-5"],
     search: ["c:11,11,6.5", "m20 20-4.2-4.2"],
     shield: ["M12 3 19.5 6v5.5c0 4.6-3.2 8.1-7.5 9.5-4.3-1.4-7.5-4.9-7.5-9.5V6z", "m9 12 2 2 4-4"],
+    chevron: ["m9 5.5 6.5 6.5L9 18.5"],
     send: ["M21 3 10.5 13.5", "M21 3l-6.5 18-4-7.5L3 9.5z"],
     plus: ["M12 5v14M5 12h14"],
     edit: ["M4 20h4L19 9l-4-4L4 16z", "m13.5 6.5 4 4"],
@@ -1215,15 +1216,17 @@
       const nameOf = (it) => (it.name === "" || it.name == null ? "(leer)" : String(it.name));
       // „(bounce)“, „(unbekannt)“ sind Sammelnamen ohne Adressen
       const hasAddresses = (it) => (kind === "sender" || kind === "rcpt") && it.name && !it.name.startsWith("(");
-      const addrBtn = (it, onclick) => h("button", { type: "button", class: "link-btn", text: it.name, onclick,
-        "aria-haspopup": "dialog", "aria-label": `${it.name}: Adressen anzeigen` });
+      // ganze Zeile anklickbar (Klick steigt zur Zeile auf); für Tastatur und Screenreader ist der Name eine Schaltfläche
+      const addrBtn = (it) => h("button", { type: "button", class: "open-btn",
+        "aria-haspopup": "dialog", "aria-label": `${it.name}: Adressen anzeigen` }, h("span", { text: it.name }), icon("chevron"));
+      const openRow = (it) => (hasAddresses(it) ? { class: "clickable", onclick: () => openAddresses(it.name, kind) } : null);
       if (state.table) {
         card.appendChild(tableEl(
           [kind === "client" ? "Client" : kind === "relay" ? "Relay" : "Domain",
             { t: "zugestellt", cls: "r" }, { t: "zurückgestellt", cls: "r" }, { t: "unzustellbar", cls: "r" },
             { t: "abgelehnt", cls: "r" }, { t: "gesamt", cls: "r" }],
-          items.map((it) => h("tr", null,
-            h("td", { class: "wrap" }, hasAddresses(it) ? addrBtn(it, () => openAddresses(it.name, kind))
+          items.map((it) => h("tr", openRow(it),
+            h("td", { class: "wrap" }, hasAddresses(it) ? addrBtn(it)
               : h("span", { class: kind === "relay" ? "host" : "", text: nameOf(it) }),
               kind === "client" && it.sasl_user ? h("span", { class: "sub", text: `Login: ${it.sasl_user}` }) : null),
             ...SERIES.map((sr) => h("td", { class: "r", text: num(it[sr.key]) })),
@@ -1246,8 +1249,7 @@
         const label = kind === "client" && it.sasl_user ? `${name} (Login ${it.sasl_user})` : name;
         const aria = `${label}: ${num(it.total)} gesamt, ` + SERIES.map((sr) => `${num(it[sr.key])} ${sr.label}`).join(", ");
         const open = hasAddresses(it);
-        // ganze Zeile anklickbar; für Tastatur und Screenreader ist der Name eine Schaltfläche
-        const li = h("li", open ? { class: "clickable", onclick: () => openAddresses(it.name, kind) } : { tabindex: "0", "aria-label": aria },
+        const li = h("li", open ? openRow(it) : { tabindex: "0", "aria-label": aria },
           h("span", { class: "name", title: label }, open ? addrBtn(it) : h("span", { class: kind === "relay" ? "mono" : "", text: name }),
             kind === "client" && it.sasl_user ? h("span", { class: "sub", text: `· ${it.sasl_user}` }) : null),
           h("span", { class: "total", text: num(it.total) }), bar);

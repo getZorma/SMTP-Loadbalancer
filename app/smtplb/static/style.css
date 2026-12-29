@@ -489,8 +489,19 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 }
 .rank li:hover, .rank li:focus-visible { background: var(--hover); }
 .rank li:focus-visible { outline-offset: -2px; }
-.rank li.clickable { cursor: pointer; }
-.rank .name .link-btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+/* Zeile öffnet ein Fenster: Name wie jeder andere, dahinter ein dezenter Pfeil */
+.clickable { cursor: pointer; }
+.open-btn {
+  display: inline-flex; align-items: center; gap: 0.25rem; max-width: 100%; vertical-align: bottom;
+  font: inherit; color: inherit; text-align: left; background: none; border: 0; padding: 0; cursor: pointer;
+}
+.open-btn span { min-width: 0; overflow-wrap: anywhere; }
+.open-btn svg { width: 12px; height: 12px; flex: none; color: var(--text-3); opacity: 0.6; transition: transform 0.12s, opacity 0.12s; }
+.clickable:hover .open-btn svg, .open-btn:focus-visible svg { color: var(--text); opacity: 1; transform: translateX(2px); }
+.open-btn:focus-visible { outline: 0; }
+.clickable:has(.open-btn:focus-visible) { background: var(--hover); outline: 2px solid var(--focus); outline-offset: -2px; }
+.tbl .open-btn { min-width: 11rem; }
+.rank .open-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rank .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .rank .name .sub { color: var(--text-2); font-size: 12px; margin-left: 0.35rem; }
 .rank .total { font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; font-weight: 500; }
@@ -604,7 +615,7 @@ dialog.wide { width: min(820px, calc(100vw - 2rem)); }
 .toast .t-body strong { display: block; font-weight: 600; }
 .toast button { border: 0; background: none; color: var(--text-3); cursor: pointer; padding: 0 0.15rem; font-size: 16px; line-height: 1; }
 @keyframes toast-in { from { transform: translateY(6px); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } .open-btn svg { transition: none; } }
 
 /* ---------- Responsiv ---------- */
 @media (max-width: 1100px) {
