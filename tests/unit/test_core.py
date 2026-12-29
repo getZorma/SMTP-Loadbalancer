@@ -209,8 +209,8 @@ class TestHealth:
         calls = []
         state = {}
 
-        def fake(host, port, helo, timeout=10.0, deadline=None):
-            calls.append((host, port, helo))
+        def fake(host, port, helo, timeout=10.0, deadline=None, protocols="all"):
+            calls.append((host, port, helo, protocols))
             seq = state[host]
             return seq.pop(0) if len(seq) > 1 else seq[0]
         monkeypatch.setattr(health, "probe", fake)
@@ -224,7 +224,10 @@ class TestHealth:
         add_relay(db, "mx.example.net", 2525)
         script.state["mx.example.net"] = [self.OK]
         core.check_health()
-        assert script.calls == [("mx.example.net", 2525, "relay.example.org")]
+        core.cfg.inet_protocols = "ipv6"             # im Dashboard geändert: die nächste Prüfung benutzt es
+        core.check_health()
+        assert script.calls == [("mx.example.net", 2525, "relay.example.org", "all"),
+                                ("mx.example.net", 2525, "relay.example.org", "ipv6")]
 
     def test_one_failure_is_not_enough(self, core, db, mk_relays, script):
         (r1, _) = mk_relays(2)
@@ -290,7 +293,7 @@ class TestHealth:
     def test_relay_deleted_during_probe_is_skipped(self, core, db, mk_relays, monkeypatch):
         (r1, r2) = mk_relays(2)
 
-        def fake(host, port, helo, timeout=10.0, deadline=None):
+        def fake(host, port, helo, **kw):
             db.x("DELETE FROM relays WHERE id=?", (r1,))
             return True, "ok", "", 0
         monkeypatch.setattr(health, "probe", fake)
@@ -533,6 +536,7 @@ def test_maintenance_loop_prunes_old_rows(core, db, postfix):
     db.x("INSERT INTO agg_hour VALUES(?,1,'a','b','sent',1,1)", (old,))
     db.x("INSERT INTO agg_hour VALUES(?,1,'a','b','sent',1,1)", (fresh,))
     db.x("INSERT INTO agg_client VALUES(?, 'c','u','sent',1)", (old,))
+    db.x("INSERT INTO agg_reject VALUES(?,'other','smtp','c',1), (?,'other','smtp','c',1)", (old, fresh))
     db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
          "sasl_user,detail) VALUES(?,'q','a','b',1,'sent','2.0.0',0,0,'','','')", (now - 30 * 86400,))
     db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
@@ -544,6 +548,7 @@ def test_maintenance_loop_prunes_old_rows(core, db, postfix):
     core.maintenance_loop()
     assert [r["hour"] for r in db.q("SELECT hour FROM agg_hour")] == [fresh]
     assert db.q("SELECT * FROM agg_client") == []
+    assert [r["hour"] for r in db.q("SELECT hour FROM agg_reject")] == [fresh]
     assert [r["ts"] for r in db.q("SELECT ts FROM deliveries")] == [fresh]
     assert [r["token"] for r in db.q("SELECT token FROM sessions")] == ["live"]
     assert db.q("SELECT * FROM queue_meta") == []
@@ -694,7 +699,7 @@ class TestHealthNewRelays:
         r1 = add_relay(db, "new.example.net", healthy=0)
         r2 = add_relay(db, "typo.example.net", healthy=0)
         res = {"new.example.net": (True, "ok", "192.0.2.5", 0), "typo.example.net": (False, "Name unbekannt", "", 0)}
-        monkeypatch.setattr(health, "probe", lambda h, p, helo, timeout=10.0, deadline=None: res[h])
+        monkeypatch.setattr(health, "probe", lambda h, p, helo, **kw: res[h])
         core.check_health()
         assert by_id(db, r1)["healthy"] == 1 and by_id(db, r1)["health_ts"]
         assert by_id(db, r2)["healthy"] == 0
@@ -711,7 +716,7 @@ class TestHealthNewRelays:
         ids = [add_relay(db, f"mx{i}.example.net") for i in range(3)]
         seen = []
         monkeypatch.setattr(health, "probe",
-                            lambda h, p, helo, timeout=10.0, deadline=None: seen.append(h) or (True, "ok", "", 0))
+                            lambda h, p, helo, **kw: seen.append(h) or (True, "ok", "", 0))
         core.check_health(only=[ids[1]])
         assert seen == ["mx1.example.net"]
         assert by_id(db, ids[0])["health_ts"] is None

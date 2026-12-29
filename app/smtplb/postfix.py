@@ -110,7 +110,7 @@ FLUSH_MIN_INTERVAL = 60
 
 
 def size_limit(cfg, relays: list[dict]) -> int:
-    """Kleinstes Limit aus MESSAGE_SIZE_LIMIT und den per EHLO SIZE angekündigten Limits
+    """Kleinstes Limit aus der eingestellten Mailgröße und den per EHLO SIZE angekündigten Limits
     der benutzbaren Relays (0 = unbekannt/unbegrenzt wird ignoriert). So wird eine zu große
     Mail schon bei der Einlieferung abgelehnt statt später auf einem Teil der Relays zu bouncen."""
     limits = [r.get("size_limit") or 0 for r in relays if r["active"] or not r["blocked"]]
@@ -148,6 +148,9 @@ class Postfix:
         self.started = False
         self.applied = None             # zuletzt erfolgreich übernommene main.cf
         self.applied_active = set()     # deren aktive Relays (Nexthops)
+        self.applied_protocols = None   # deren inet_protocols (Änderung braucht stop + start)
+        self.start_failed = False       # letztes stop + start gescheitert: Postfix läuft nicht
+        self.restart_lock = threading.Lock()   # Watchdog wartet, solange stop + start läuft
         self.flush_lock = threading.Lock()
         self.flush_timer = None
         self.last_flush = 0.0
@@ -178,7 +181,7 @@ class Postfix:
         path = os.path.join(self.cfg.postfix_dir, "main.cf")
         new = render_main_cf(self.cfg, relays, relay_tls)
         active = {nexthop(r) for r in relays if r["active"]}
-        if new == self.applied:
+        if new == self.applied and not self.start_failed:
             return False
         try:
             with open(path) as f:
@@ -190,16 +193,23 @@ class Postfix:
             with open(tmp, "w") as f:
                 f.write(new)
             os.replace(tmp, path)
+        protocols = self.cfg.inet_protocols
         if not self.started:            # `postfix start` liest die Datei
-            self.applied, self.applied_active = new, active
+            self.applied, self.applied_active, self.applied_protocols = new, active, protocols
             return True
-        r = self._run("postfix", "reload", check=False)
-        if r.returncode != 0:
-            log.error("postfix reload fehlgeschlagen (wird wiederholt): %s", r.stderr.strip())
-            return True
-        log.info("Postfix neu geladen")
+        if self.start_failed or (self.applied_protocols is not None and protocols != self.applied_protocols):
+            # inet_protocols übernimmt Postfix nicht per reload, nur bei stop + start
+            if not self.restart():
+                return True             # wird beim nächsten Abgleich wiederholt
+            log.info("Postfix neu gestartet (inet_protocols = %s)", protocols)
+        else:
+            r = self._run("postfix", "reload", check=False)
+            if r.returncode != 0:
+                log.error("postfix reload fehlgeschlagen (wird wiederholt): %s", r.stderr.strip())
+                return True
+            log.info("Postfix neu geladen")
         added = active - self.applied_active
-        self.applied, self.applied_active = new, active
+        self.applied, self.applied_active, self.applied_protocols = new, active, protocols
         if added:
             # zurückgestellte Mails über das neu aktive Relay versuchen
             self.schedule_flush()
@@ -238,9 +248,23 @@ class Postfix:
             self._run("postfix", "stop", check=False)
             self.started = False
 
+    def restart(self) -> bool:
+        """stop + start (Mails in der Warteschlange bleiben im Spool). Der Watchdog wartet
+        währenddessen. Scheitert der Start (start_failed), macht das Dashboard die Änderung
+        rückgängig; sonst versucht es der nächste Abgleich bzw. der Watchdog."""
+        with self.restart_lock:
+            self._run("postfix", "stop", check=False, timeout=120)
+            r = self._run("postfix", "start", check=False, timeout=120)
+        self.start_failed = r.returncode != 0
+        if self.start_failed:
+            log.error("postfix start nach stop fehlgeschlagen: %s", (r.stdout + r.stderr).strip())
+            return False
+        return True
+
     def running(self) -> bool:
-        # hängt `postfix status` nur, gilt Postfix weiter als laufend (Watchdog)
-        return self._run("postfix", "status", check=False, timeout=30).returncode in (0, TIMEOUT_RC)
+        with self.restart_lock:
+            # hängt `postfix status` nur, gilt Postfix weiter als laufend (Watchdog)
+            return self._run("postfix", "status", check=False, timeout=30).returncode in (0, TIMEOUT_RC)
 
     def queue(self, limit=200) -> dict:
         r = self._run("postqueue", "-j", check=False, timeout=30)

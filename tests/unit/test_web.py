@@ -11,7 +11,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from conftest import add_relay, audit_actions
-from smtplb import auth, dnsbl, health, web
+from smtplb import __version__, auth, dnsbl, health, web
 from smtplb.core import Core
 from smtplb.web import INT_SETTINGS, create_app
 
@@ -105,8 +105,8 @@ def test_anonymous_without_csrf_header_still_401_not_403(app_env, anon):
 
 
 def test_public_endpoints_open(anon):
-    assert anon.get("/api/health").json() == {"ok": True, "app": "smtplb", "version": "1.0.0",
-                                              "hostname": "relay.example.org"}
+    assert anon.get("/api/health").json() == {"ok": True, "app": "smtplb", "version": __version__,
+                                              "hostname": "relay.example.org", "settings_in_db": True}
     me = anon.get("/api/me").json()
     # Benutzername erst nach der Anmeldung
     assert me["authenticated"] is False and me["password_set"] is True and me["user"] is None
@@ -258,7 +258,7 @@ class TestLogin:
                 c.post("/api/login", json={"username": "admin", "password": "x"},
                        headers={"X-Forwarded-For": "203.0.113.7"})
         assert set(auth._fails) == {"172.19.0.1"}
-        warnings = [r for r in caplog.records if "TRUSTED_PROXIES" in r.getMessage()]
+        warnings = [r for r in caplog.records if "vertrauten Proxys" in r.getMessage()]
         assert len(warnings) == 1                                          # einmal, nicht pro Anfrage
         auth._fails.clear()
         c = client_from(app_env.app, "172.18.0.2")
@@ -499,7 +499,7 @@ class TestRelays:
             app_env.cfg, app_env.postfix.last)
 
     def test_check_endpoint(self, api, app_env, relay_ids, monkeypatch):
-        monkeypatch.setattr(health, "probe", lambda h, p, helo, timeout=10: (True, "ok", "198.51.100.77", 0))
+        monkeypatch.setattr(health, "probe", lambda h, p, helo, **kw: (True, "ok", "198.51.100.77", 0))
         assert api.post("/api/check").status_code == 200
         assert app_env.db.relays()[0]["last_ip"] == "198.51.100.77"
         assert app_env.core.wake_dnsbl.is_set()
@@ -548,8 +548,10 @@ class TestOverview:
         app_env.core.block(relay_ids[0], "admin", "x")
         app_env.db.x("UPDATE relays SET healthy=0, health_msg='refused' WHERE id=?", (relay_ids[3],))
         app_env.core.reconcile()
-        self.seed(app_env.db, 0, "rejected", 2)
-        self.seed(app_env.db, 0, "rejected", 1, age=3 * 86400)
+        now = int(time.time())
+        for t, n in ((now, 2), (now - 3 * 86400, 1)):        # genaue Zahl aus agg_reject, nicht aus den Detailzeilen
+            app_env.db.x("INSERT INTO agg_reject VALUES(?,'other','smtp','10.0.0.1',?)", (t - t % 3600, n))
+        self.seed(app_env.db, 0, "rejected", 1)
         j = api.get("/api/overview").json()
         states = {r["id"]: r["state"] for r in j["relays"]}
         assert states[relay_ids[0]] == "blocked" and states[relay_ids[3]] == "down"
@@ -880,8 +882,12 @@ class TestSettings:
         assert j["active_percent"] == 50 and j["dnsbl_enabled"] == 1 and j["retention_days"] == 90
         assert "zen.spamhaus.org" in j["dnsbl_zones"].split()
         assert j["spamhaus_dqs_key_set"] is False
-        assert j["mynetworks"] == app_env.cfg.mynetworks
+        assert j["mynetworks"] == []                    # Loopback ist implizit und wird nicht gezeigt
         assert (j["smtp_port"], j["submission_port"]) == (25, 587)
+        assert (j["http_port"], j["http_bind"]) == (8443, "0.0.0.0")
+        assert (j["mail_hostname"], j["trusted_proxies"], j["message_size_limit"]) == \
+            ("relay.example.org", [], 52428800)
+        assert (j["inet_protocols"], j["admin_user"]) == ("all", "admin")
         assert set(INT_SETTINGS) <= set(j)
 
     @pytest.mark.parametrize("key", sorted(INT_SETTINGS))
@@ -1149,7 +1155,7 @@ class TestRelayProbing:
         import threading
         seen, done = [], threading.Event()
 
-        def fake(host, port, helo, timeout=10.0, deadline=None):
+        def fake(host, port, helo, **kw):
             seen.append(host)
             done.set()
             return True, "ok", "192.0.2.9", 2048
@@ -1254,3 +1260,364 @@ def test_manual_unblock_via_api_sets_override(api, app_env, relay_ids):
     r = app_env.db.relays()[0]
     assert r["blocked"] == 0 and r["dnsbl_ignore"] == ["z1.test"]
     assert api.get("/api/overview").json()["relays"][0]["dnsbl_ignore"] == ["z1.test"]
+
+
+# ---------- Server-Einstellungen (seit 1.3 in der Datenbank statt .env) ----------
+class FakeRun:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, *args, **kw):
+        self.calls.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+@pytest.fixture
+def live(cfg, db, tmp_path, monkeypatch):
+    """App mit echter Postfix-Klasse (schreibt main.cf ins tmp-Verzeichnis), Subprozesse abgefangen."""
+    from smtplb import postfix as postfix_mod
+    from smtplb import settings
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<html></html>")
+    monkeypatch.setattr(web, "STATIC", str(static))
+    os.makedirs(cfg.postfix_dir)
+    os.makedirs(cfg.run_dir, exist_ok=True)
+    settings.init(cfg, db, environ={"MAIL_HOSTNAME": "relay.example.org", "TRUSTED_PROXIES": "",
+                                    "MYNETWORKS": ""})
+    cfg.trusted_proxies = []                # wie im cfg-Fixture: kein Proxy vertraut
+    db.set("trusted_proxies", "")
+    pf = postfix_mod.Postfix(cfg)
+    run = FakeRun()
+    monkeypatch.setattr(pf, "_run", run)
+    monkeypatch.setattr(pf, "schedule_flush", lambda: None)
+    core = Core(cfg, db, pf)
+    core.reconcile()
+    pf.started = True                       # wie nach postfix.start()
+    auth.set_admin_password(db, PASSWORD)
+    app = create_app(cfg, db, core)
+    app.state.probe_soon = lambda rid: None
+    c = TestClient(app)
+    c.cookies.set(web.COOKIE, auth.create_session(db))
+    c.headers.update(HDR)
+    return types.SimpleNamespace(cfg=cfg, db=db, core=core, pf=pf, run=run, app=app, api=c)
+
+
+def main_cf(env):
+    out = {}
+    for line in open(os.path.join(env.cfg.postfix_dir, "main.cf")).read().splitlines():
+        if " = " in line and not line.startswith("#"):
+            k, v = line.split(" = ", 1)
+            out[k] = v
+        elif line.endswith(" ="):
+            out[line[:-2]] = ""
+    return out
+
+
+class TestServerSettings:
+    def test_hostname_rerenders_main_cf_and_reloads(self, live):
+        assert main_cf(live)["myhostname"] == "relay.example.org"
+        r = live.api.put("/api/settings", json={"mail_hostname": "New-LB.Example.COM"})
+        assert r.status_code == 200 and r.json() == {"ok": True}
+        assert main_cf(live)["myhostname"] == "new-lb.example.com"
+        assert live.run.calls == [("postfix", "reload")]
+        assert live.api.get("/api/settings").json()["mail_hostname"] == "new-lb.example.com"
+        assert live.api.get("/api/health").json()["hostname"] == "new-lb.example.com"
+        assert live.db.get("mail_hostname") == "new-lb.example.com"
+        assert ("admin", "Einstellungen geändert", "mail_hostname: relay.example.org → new-lb.example.com") \
+            in audit_actions(live.db)
+
+    def test_health_probe_uses_new_hostname(self, live, monkeypatch):
+        from conftest import add_relay as add
+        add(live.db, "mx1.example.net")
+        helos = []
+        monkeypatch.setattr(health, "probe", lambda h, p, helo, **k: helos.append(helo) or (True, "ok", "", 0))
+        live.api.put("/api/settings", json={"mail_hostname": "lb2.example.com"})
+        live.core.check_health()
+        assert helos == ["lb2.example.com"]
+
+    @pytest.mark.parametrize("value", ["10.0.0.0/8\n192.168.0.0/16", ["10.0.0.0/8", "192.168.0.0/16"],
+                                       "10.0.0.0/8, 192.168.0.0/16", "127.0.0.1/8 10.0.0.0/8 192.168.0.0/16"])
+    def test_mynetworks_list_or_string(self, live, value):
+        assert live.api.put("/api/settings", json={"mynetworks": value}).status_code == 200
+        assert main_cf(live)["mynetworks"] == "127.0.0.0/8 [::1]/128 10.0.0.0/8 192.168.0.0/16"
+        assert live.api.get("/api/settings").json()["mynetworks"] == ["10.0.0.0/8", "192.168.0.0/16"]
+        assert live.api.get("/api/overview").json()["mynetworks"] == ["10.0.0.0/8", "192.168.0.0/16"]
+        assert live.api.put("/api/settings", json={"mynetworks": ""}).status_code == 200
+        assert main_cf(live)["mynetworks"] == "127.0.0.0/8 [::1]/128"
+        assert any(a[2] == "mynetworks: 10.0.0.0/8, 192.168.0.0/16 → (leer)" for a in audit_actions(live.db))
+
+    def test_size_limit(self, live):
+        assert live.api.put("/api/settings", json={"message_size_limit": 20 * 1024 * 1024}).status_code == 200
+        assert main_cf(live)["message_size_limit"] == "20971520"
+        j = live.api.get("/api/settings").json()
+        assert j["message_size_limit"] == j["message_size_limit_effective"] == 20971520
+        assert live.api.get("/api/overview").json()["message_size_limit_config"] == 20971520
+        assert any("message_size_limit: 52428800 (50 MiB) → 20971520 (20 MiB)" == a[2]
+                   for a in audit_actions(live.db))
+
+    def test_inet_protocols_needs_stop_and_start(self, live):
+        assert live.api.put("/api/settings", json={"inet_protocols": "ipv4"}).status_code == 200
+        assert main_cf(live)["inet_protocols"] == "ipv4"
+        assert live.run.calls == [("postfix", "stop"), ("postfix", "start")]
+        live.run.calls.clear()
+        live.api.put("/api/settings", json={"inet_protocols": "ipv4", "mail_hostname": "x.example.com"})
+        assert live.run.calls == [("postfix", "reload")]          # Protokoll unverändert: nur reload
+        live.run.calls.clear()
+        live.api.put("/api/settings", json={"inet_protocols": "ipv4"})
+        assert live.run.calls == []                                # gar nichts geändert
+
+    def test_rename_admin_user_affects_login_immediately(self, live):
+        assert live.api.put("/api/settings", json={"admin_user": "chef"}).status_code == 200
+        assert live.api.get("/api/me").json()["user"] == "chef"   # Sitzung bleibt gültig
+        anon = TestClient(live.app)
+        assert anon.post("/api/login", json={"username": "admin", "password": PASSWORD}).status_code == 401
+        assert anon.post("/api/login", json={"username": "chef", "password": PASSWORD}).status_code == 200
+        assert ("chef", "angemeldet", "testclient") in audit_actions(live.db)
+        assert ("admin", "Einstellungen geändert", "admin_user: admin → chef") in audit_actions(live.db)
+        assert live.run.calls == []                                # main.cf unverändert, kein reload
+
+    def test_trusted_proxy_change_affects_client_ip_immediately(self, live):
+        via = client_from(live.app, "10.0.0.5")
+        xff = {"X-Forwarded-For": "203.0.113.7"}
+        via.post("/api/login", json={"username": "admin", "password": "x"}, headers=xff)
+        assert set(auth._fails) == {"10.0.0.5"}                   # Proxy nicht vertraut
+        auth._fails.clear()
+        assert live.api.put("/api/settings", json={"trusted_proxies": "10.0.0.0/24"}).status_code == 200
+        via.post("/api/login", json={"username": "admin", "password": "x"}, headers=xff)
+        assert set(auth._fails) == {"203.0.113.7"}
+        assert live.api.get("/api/settings").json()["trusted_proxies"] == ["10.0.0.0/24"]
+
+    def test_warning_when_removing_the_proxy_this_request_came_through(self, live):
+        live.api.put("/api/settings", json={"trusted_proxies": "10.0.0.5, 192.0.2.1"})
+        c = client_from(live.app, "10.0.0.5")
+        c.cookies.set(web.COOKIE, auth.create_session(live.db))
+        c.headers.update({**HDR, "X-Forwarded-For": "203.0.113.7"})
+        r = c.put("/api/settings", json={"trusted_proxies": "10.0.0.5"})     # bleibt drin
+        assert r.status_code == 200 and "warning" not in r.json()
+        r = c.put("/api/settings", json={"trusted_proxies": "192.0.2.1"})    # erlaubt, aber Warnung
+        assert r.status_code == 200 and "10.0.0.5" in r.json()["warning"]
+        assert live.cfg.trusted_proxies == ["192.0.2.1"]
+        # ohne Proxy (kein X-Forwarded-For) gibt es keine Warnung
+        assert "warning" not in live.api.put("/api/settings", json={"trusted_proxies": ""}).json()
+
+    @pytest.mark.parametrize("body,needle", [
+        ({"mail_hostname": "bad host"}, "bad host"),
+        ({"mail_hostname": None}, "Hostname"),
+        ({"mynetworks": "10.0.0.0/8 0.0.0.0/1"}, "0.0.0.0/1"),
+        ({"mynetworks": "10.0.0.0/8, kein-netz"}, "kein-netz"),
+        ({"mynetworks": "fe80::1%eth0"}, "fe80::1%eth0"),
+        ({"mynetworks": {"a": 1}}, "Erlaubte Netze"),
+        ({"trusted_proxies": ["10.0.0.1", "caddy"]}, "caddy"),
+        ({"message_size_limit": 1000}, "1 MiB bis 1 GiB"),
+        ({"message_size_limit": "viel"}, "viel"),
+        ({"inet_protocols": "both"}, "both"),
+        ({"admin_user": "a b"}, "a b"),
+        ({"admin_user": "x" * 65}, "Admin-Benutzername"),
+    ])
+    def test_validation_400_names_entry_and_changes_nothing(self, live, body, needle):
+        before = {k: live.db.get(k) for k in ("mail_hostname", "mynetworks", "admin_user", "active_percent")}
+        cfg_before = (live.cfg.hostname, list(live.cfg.mynetworks), live.cfg.admin_user)
+        r = live.api.put("/api/settings", json={**body, "mail_hostname": body.get("mail_hostname", "ok.example.com"),
+                                                "active_percent": 75})
+        assert r.status_code == 400 and needle in r.json()["detail"]
+        assert {k: live.db.get(k) for k in before} == before
+        assert (live.cfg.hostname, list(live.cfg.mynetworks), live.cfg.admin_user) == cfg_before
+        assert live.run.calls == []
+
+    @pytest.mark.parametrize("bad", [{"dnsbl_zones": "nicht gültig!"}, {"spamhaus_dqs_key": "?"}, {"relay_tls": "x"},
+                                     {"retention_days": 0}, {"mail_hostname": "1.2.3.4"}])
+    def test_late_validation_error_changes_nothing(self, live, bad):
+        before = {r["key"]: r["value"] for r in live.db.q("SELECT * FROM settings")}
+        audits = len(audit_actions(live.db))
+        r = live.api.put("/api/settings", json={"active_percent": 75, "health_interval": 99, "admin_user": "chef", **bad})
+        assert r.status_code == 400
+        assert {r["key"]: r["value"] for r in live.db.q("SELECT * FROM settings")} == before
+        assert live.cfg.admin_user == "admin" and len(audit_actions(live.db)) == audits and live.run.calls == []
+
+    def test_failed_commit_leaves_cfg_and_postfix_unchanged(self, live, monkeypatch):
+        def fail(*a, **k):
+            raise RuntimeError("Platte voll")
+        monkeypatch.setattr(live.db, "audit", fail)          # letzter Schritt vor dem COMMIT
+        with pytest.raises(RuntimeError):
+            live.api.put("/api/settings", json={"mail_hostname": "a.example.com", "active_percent": 75})
+        assert live.db.get("mail_hostname") == live.cfg.hostname == "relay.example.org"
+        assert live.db.get("active_percent") == "50" and live.run.calls == []
+
+    def test_inet_protocols_rolled_back_when_postfix_does_not_start(self, live, monkeypatch):
+        """Server ohne IPv6: sonst käme der Container (und das Dashboard) nicht mehr hoch."""
+        up = []
+
+        def run(*args, **kw):
+            live.run.calls.append(args)
+            ok = args[1] != "start" or main_cf(live)["inet_protocols"] != "ipv6"
+            up.append(args[1] == "start" and ok)
+            return types.SimpleNamespace(returncode=0 if ok else 1, stdout="", stderr="")
+        monkeypatch.setattr(live.pf, "_run", run)
+        r = live.api.put("/api/settings", json={"inet_protocols": "ipv6", "mail_hostname": "a.example.com",
+                                                "active_percent": 75})
+        assert r.status_code == 400 and "ipv6" in r.json()["detail"]
+        assert live.run.calls == [("postfix", "stop"), ("postfix", "start")] * 2 and up[-1]
+        assert main_cf(live)["inet_protocols"] == live.cfg.inet_protocols == live.db.get("inet_protocols") == "all"
+        assert main_cf(live)["myhostname"] == live.cfg.hostname == live.db.get("mail_hostname") == "relay.example.org"
+        assert live.db.get("active_percent") == "50" and live.pf.start_failed is False
+        assert audit_actions(live.db)[-1][:2] == ("system", "Einstellungen zurückgenommen")
+
+    def test_several_changes_one_audit_row(self, live):
+        live.api.put("/api/settings", json={"mail_hostname": "a.example.com", "admin_user": "chef",
+                                            "active_percent": 60})
+        rows = [a for a in audit_actions(live.db) if a[1] == "Einstellungen geändert"]
+        assert rows == [("admin", "Einstellungen geändert",
+                         "active_percent=60, mail_hostname: relay.example.org → a.example.com, "
+                         "admin_user: admin → chef")]
+
+    def test_settings_persist_in_db_over_env(self, live):
+        """Neustart: DB gewinnt gegen die (alten) Startwerte in der Umgebung."""
+        from smtplb import settings
+        from smtplb.config import Config
+        live.api.put("/api/settings", json={"mail_hostname": "a.example.com", "mynetworks": "10.0.0.0/8"})
+        cfg2 = Config()
+        settings.init(cfg2, live.db, environ={"MAIL_HOSTNAME": "old.example.com", "MYNETWORKS": "192.0.2.0/24"})
+        assert cfg2.hostname == "a.example.com" and cfg2.mynetworks[2:] == ["10.0.0.0/8"]
+
+    def test_overview_hint_fields(self, live):
+        j = live.api.get("/api/overview").json()
+        assert j["relays"] == [] and j["mynetworks"] == [] and j["smtp_users"] == 0
+        assert (j["smtp_port"], j["submission_port"]) == (25, 587)
+        live.api.post("/api/smtp-users", json={"username": "scanner", "password": "x" * 12})
+        assert live.api.get("/api/overview").json()["smtp_users"] == 1
+
+
+# ---------- Abgelehnte Einlieferungen ----------
+class TestRejections:
+    REASONS = {"not_whitelisted", "auth_failed", "auth_required", "tls_required", "too_large", "invalid_address",
+               "rate_limited", "other"}
+    NOW = calendar.timegm((2024, 5, 15, 12, 30, 0))
+
+    @pytest.fixture
+    def env(self, app_env, monkeypatch):
+        freeze(monkeypatch, self.NOW)
+        monkeypatch.setattr(web.auth, "check_session", lambda *a: True)
+        return app_env
+
+    @staticmethod
+    def add(db, ts, reason="not_whitelisted", service="smtp", client="10.0.0.1", n=1, rows=None, **kw):
+        for _ in range(n if rows is None else rows):
+            db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,sasl_user,"
+                 "detail,reason,service) VALUES(?,'',?,?,0,'rejected','5.7.1',0,0,?,?,?,?,?)",
+                 (ts, kw.get("sender", "a.org"), kw.get("rcpt", "b.org"), client, kw.get("login", ""),
+                  kw.get("detail", "554 Client host rejected: Access denied"), reason, service))
+        db.x("INSERT INTO agg_reject VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET count=count+excluded.count",
+             (ts - ts % 3600, reason, service, client, n))
+
+    def test_empty(self, env, api):
+        j = api.get("/api/rejections").json()
+        assert set(j["reasons"]) == self.REASONS and set(j["services"]) == {"smtp", "submission"}
+        assert j["total"] == j["stored"] == j["not_stored"] == 0 and j["items"] == j["clients"] == []
+        assert j["range"] == "24h" and j["bucket"] == "hour" and len(j["timeline"]) == 24
+        assert (j["smtp_port"], j["submission_port"], j["mynetworks"]) == (25, 587, [])
+        assert (j["retention_days"], j["detail_retention_days"]) == (90, 14)
+
+    def test_summary_is_exact_beyond_stored_rows(self, env, api):
+        self.add(env.db, self.NOW - 60, n=500, rows=20)
+        self.add(env.db, self.NOW - 50, "rate_limited", n=3)
+        self.add(env.db, self.NOW - 40, "auth_failed", "submission", "10.0.0.2", n=2, login="scanner")
+        self.add(env.db, self.NOW - 2 * 86400, n=9)                      # außerhalb von 24h
+        j = api.get("/api/rejections").json()
+        assert (j["total"], j["stored"], j["not_stored"], len(j["items"])) == (505, 25, 480, 25)
+        assert {k: v for k, v in j["reasons"].items() if v} == {"not_whitelisted": 500, "rate_limited": 3, "auth_failed": 2}
+        assert j["services"] == {"smtp": 503, "submission": 2}
+        last = j["timeline"][-1]
+        assert last["total"] == 505 and last["reasons"] == {"not_whitelisted": 500, "rate_limited": 3, "auth_failed": 2}
+        assert j["clients"] == [
+            {"client": "10.0.0.1", "count": 503, "reason": "not_whitelisted", "services": ["smtp"],
+             "reasons": {"not_whitelisted": 500, "rate_limited": 3}, "last_ts": self.NOW - 50},
+            {"client": "10.0.0.2", "count": 2, "reason": "auth_failed", "services": ["submission"],
+             "reasons": {"auth_failed": 2}, "last_ts": self.NOW - 40}]
+        assert set(j["items"][0]) == {"id", "ts", "reason", "service", "client", "sasl_user", "sender_domain",
+                                      "rcpt_domain", "dsn", "detail"}
+        assert j["items"][0]["sasl_user"] == "scanner"                   # neueste zuerst
+        assert api.get("/api/overview").json()["rejected_h24"] == 505
+
+    @pytest.mark.parametrize("query,want", [
+        ("reason=auth_failed", ["10.0.0.2"]), ("service=submission", ["10.0.0.3", "10.0.0.2"]),
+        ("reason=too_large&service=smtp", []), ("q=SCANNER", ["10.0.0.2"]), ("q=10.0.0.1", ["10.0.0.1"]),
+        ("q=evil.example", ["10.0.0.3"]), ("q=file+too+big", ["10.0.0.3"]), ("q=%25", []), ("q=_", []),
+        ("limit=1", ["10.0.0.3"]), ("limit=0", ["10.0.0.3"]), ("limit=99999", ["10.0.0.3", "10.0.0.2", "10.0.0.1"]),
+        ("range=7d", ["10.0.0.3", "10.0.0.2", "10.0.0.1", "10.0.0.4"]),
+        ("client=10.0.0.1", ["10.0.0.1"]), ("client=10.0.0.4", []), ("client=10.0.0.4&range=7d", ["10.0.0.4"]),
+        ("client=10.0.0.2&reason=too_large", []), ("client=10.0.0.3&q=evil", ["10.0.0.3"]), ("client=", ["10.0.0.3", "10.0.0.2", "10.0.0.1"]),
+    ])
+    def test_filters(self, env, api, query, want):
+        db = env.db
+        self.add(db, self.NOW - 30)
+        self.add(db, self.NOW - 20, "auth_failed", "submission", "10.0.0.2", login="scanner", detail="535 x")
+        self.add(db, self.NOW - 10, "too_large", "submission", "10.0.0.3", sender="evil.example",
+                 detail="552 5.3.4 Error: message file too big")
+        self.add(db, self.NOW - 3 * 86400, client="10.0.0.4")
+        j = api.get("/api/rejections?" + query).json()
+        assert [i["client"] for i in j["items"]] == want
+        assert j["total"] == (4 if "7d" in query else 3)                 # die Zusammenfassung filtert nicht
+
+    @pytest.mark.parametrize("rng,bucket_,n", [("24h", "hour", 24), ("7d", "hour", 168), ("30d", "day", 30), ("90d", "day", 90)])
+    def test_ranges(self, env, api, rng, bucket_, n):
+        self.add(env.db, self.NOW - 60, n=4)
+        j = api.get(f"/api/rejections?range={rng}").json()
+        assert (j["range"], j["bucket"], len(j["timeline"])) == (rng, bucket_, n)
+        assert j["since"] == j["timeline"][0]["t"] and j["until"] > self.NOW
+        assert j["timeline"][-1]["total"] == sum(b["total"] for b in j["timeline"]) == j["total"] == 4
+
+    @pytest.mark.parametrize("query,needle", [
+        ("range=1h", "Zeitraum"), ("reason=foo", "not_whitelisted"), ("service=imap", "submission"), ("q=" + "x" * 201, "zu lang")])
+    def test_validation(self, api, query, needle):
+        r = api.get("/api/rejections?" + query)
+        assert r.status_code == 400 and needle in r.json()["detail"]
+        assert api.get("/api/rejections?limit=abc").status_code == 422
+
+    def test_client_filter_is_exact(self, env, api):
+        for i, c in enumerate(("10.0.0.1", "10.0.0.10", "110.0.0.1", "2001:db8::1", "2001:db8::10", "(weitere)", "(unbekannt)")):
+            self.add(env.db, self.NOW - 10 - i, client=c)
+        get = lambda c: [i["client"] for i in api.get("/api/rejections", params={"client": c}).json()["items"]]
+        for c in ("10.0.0.1", "110.0.0.1", "2001:db8::1", "(weitere)", "(unbekannt)"):
+            assert get(c) == [c]
+        assert get("2001:DB8:0::1") == ["2001:db8::1"]                   # andere Schreibweise derselben IP
+        assert get("10.0.0.99") == []
+        j = api.get("/api/rejections", params={"client": "10.0.0.1"}).json()
+        assert j["total"] == 7 and len(j["clients"]) == 7                # die Zusammenfassung filtert nicht
+
+    @pytest.mark.parametrize("c", ["10.0.0", "%", "foo", "10.0.0.0/8", "fe80::1%eth0", "(andere)", "' OR 1=1 --"])
+    def test_client_filter_validated(self, api, c):
+        r = api.get("/api/rejections", params={"client": c})
+        assert r.status_code == 400 and "Client ungültig" in r.json()["detail"]
+
+    def test_deliveries_without_rejections(self, env, api):
+        """Eine Flut von Ablehnungen verdrängt die Zustellungen nicht, wenn man sie ausschließt."""
+        env.db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,sasl_user,"
+                 "detail) VALUES(?,'Q1','a.org','b.org',1,'bounced','5.0.0',0,0,'10.0.0.9','','550 x')", (self.NOW - 100,))
+        self.add(env.db, self.NOW - 60, n=30)
+        st = lambda qs: [i["status"] for i in api.get("/api/deliveries?" + qs).json()["items"]]
+        assert st("limit=10") == ["rejected"] * 10                       # Standard wie bisher
+        assert st("limit=10&rejected=0") == st("limit=10&rejected=0&status=problems") == ["bounced"]
+        assert st("q=10.0.0.1&limit=5") == ["rejected"] * 5              # die Suche findet sie weiter
+        assert st("rejected=0&status=rejected") == []
+        assert api.get("/api/deliveries?rejected=foo").status_code == 422
+
+    def test_old_rows_without_service_count_in_total(self, env, api):
+        self.add(env.db, self.NOW - 60, "too_large", "", n=2)
+        j = api.get("/api/rejections").json()
+        assert j["total"] == 2 and j["services"] == {"smtp": 0, "submission": 0} and j["items"][0]["service"] == ""
+
+    def test_queries_use_indexes(self, env, api, monkeypatch):
+        """Genau die Abfragen, die der Endpunkt stellt."""
+        self.add(env.db, self.NOW - 60)
+        seen, q, one = [], env.db.q, env.db.one
+        monkeypatch.setattr(env.db, "q", lambda sql, a=(): seen.append((sql, a)) or q(sql, a))
+        monkeypatch.setattr(env.db, "one", lambda sql, a=(): seen.append((sql, a)) or one(sql, a))
+        assert api.get("/api/rejections?reason=not_whitelisted&service=smtp&q=10").status_code == 200
+        assert api.get("/api/rejections?client=10.0.0.1").status_code == 200
+        seen = [(s, a) for s, a in seen if "agg_reject" in s or "deliveries" in s]
+        assert len(seen) == 12
+        for sql, args in seen:
+            plan = " ".join(r["detail"] for r in q("EXPLAIN QUERY PLAN " + sql, args))
+            assert "SCAN" not in plan, (sql, plan)
+            assert ("USING PRIMARY KEY (hour>?)" if "agg_reject" in sql else "deliveries_rejected") in plan, (sql, plan)

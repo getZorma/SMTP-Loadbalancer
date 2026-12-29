@@ -92,6 +92,8 @@ def test_parse_relay_spec_trailing_newline_is_stripped_not_kept():
     ("2001:DB8::/32", ["2001:db8::/32"]),
     ("::1", ["::1/128"]),
     ("fd00::1/64", ["fd00::/64"]),
+    # IPv4 in IPv6-Schreibweise: Postfix sieht solche Clients als IPv4
+    ("::ffff:10.1.2.3", ["10.1.2.3/32"]), ("::ffff:10.0.0.0/104", ["10.0.0.0/8"]), ("::ffff:0:0/96", ["0.0.0.0/0"]),
 ])
 def test_parse_networks_ok(value, want):
     assert parse_networks(value) == want
@@ -105,7 +107,7 @@ def test_parse_networks_invalid(value):
         parse_networks(value)
 
 
-# ---------- load ----------
+# ---------- load (nur noch .env-Schlüssel; Hostname, Netze … siehe test_settings.py) ----------
 ENV_KEYS = ["MAIL_HOSTNAME", "MYNETWORKS", "RELAYS", "INET_PROTOCOLS", "DATA_DIR", "SMTP_PORT",
             "SUBMISSION_PORT", "HTTP_PORT", "DNS_PORT", "HTTP_BIND", "MESSAGE_SIZE_LIMIT", "ADMIN_USER",
             "TRUSTED_PROXIES"]
@@ -122,55 +124,53 @@ def env(monkeypatch):
 def test_load_defaults(env):
     c = load()
     assert c.hostname == "box.local"
-    assert c.mynetworks == ["::1/128", "127.0.0.0/8"] or c.mynetworks == ["127.0.0.0/8", "::1/128"]
+    assert c.mynetworks == ["127.0.0.0/8", "::1/128"]
     assert c.relays_seed == []
     assert (c.smtp_port, c.submission_port, c.http_port) == (25, 587, 8443)
-    assert c.dns_port == 5335
+    assert c.dns_port == 5335 and c.http_bind == "0.0.0.0"
     assert c.inet_protocols == "all" and c.admin_user == "admin"
     assert c.trusted_proxies == ["127.0.0.1", "::1"]
     assert c.data_dir == "/data" and c.db_path == "/data/db/smtplb.sqlite"
     assert c.message_size_limit == 52428800
 
 
-def test_load_hostname_lowercased(env):
-    env("MAIL_HOSTNAME", "Relay.Example.ORG")
-    assert load().hostname == "relay.example.org"
+def test_load_ignores_settings_that_live_in_the_db(env):
+    """Die sechs Server-Einstellungen übernimmt settings.init() (mit der DB), nicht load()."""
+    env("MAIL_HOSTNAME", "relay.example.org"); env("MYNETWORKS", "10.0.0.0/8")
+    env("TRUSTED_PROXIES", "10.0.0.1"); env("MESSAGE_SIZE_LIMIT", "1000"); env("INET_PROTOCOLS", "ipv4")
+    env("ADMIN_USER", "root")
+    c = load()
+    assert c.hostname == "box.local" and c.mynetworks == ["127.0.0.0/8", "::1/128"]
+    assert c.trusted_proxies == ["127.0.0.1", "::1"] and c.message_size_limit == 52428800
+    assert c.inet_protocols == "all" and c.admin_user == "admin"
 
 
-@pytest.mark.parametrize("h", [h for h in HOSTILE if h and not h.endswith("\n") and "\x00" not in h])
-def test_load_rejects_hostile_hostname(env, h):
-    env("MAIL_HOSTNAME", h)
-    if not h:
-        assert load().hostname == "box.local"      # leer -> Fallback
-        return
-    with pytest.raises(SystemExit):
-        load()
+def test_load_empty_values_count_as_unset(env):
+    # Compose übergibt fehlende Schlüssel als KEY="" – auch die int()-Umwandlungen
+    for k in ENV_KEYS:
+        env(k, "")
+    c = load()
+    assert (c.smtp_port, c.submission_port, c.http_port, c.dns_port) == (25, 587, 8443, 5335)
+    assert c.http_bind == "0.0.0.0" and c.data_dir == "/data" and c.relays_seed == []
+    for k in ENV_KEYS:
+        env(k, "  ")
+    assert load().smtp_port == 25
 
 
-def test_load_rejects_hostname_with_trailing_newline(env):
-    env("MAIL_HOSTNAME", "relay.example.org\n")
-    with pytest.raises(SystemExit):
-        load()
+@pytest.mark.parametrize("fqdn", ["", "localhost.", "bad host", "x" * 300, "ä.example"])
+def test_default_hostname_fallback(monkeypatch, fqdn):
+    monkeypatch.setattr(config.socket, "getfqdn", lambda: fqdn)
+    assert config.default_hostname() == "smtp-relay.localdomain"
 
 
-def test_load_mynetworks_always_has_loopback_first(env):
-    env("MYNETWORKS", "10.0.0.0/8 192.168.0.0/16")
-    nets = load().mynetworks
-    assert nets[:2] == ["::1/128", "127.0.0.0/8"] or nets[:2] == ["127.0.0.0/8", "::1/128"]
-    assert nets[2:] == ["10.0.0.0/8", "192.168.0.0/16"]
+def test_default_hostname_fqdn_lowercased_and_oserror(monkeypatch):
+    monkeypatch.setattr(config.socket, "getfqdn", lambda: "Mail.Example.COM")
+    assert config.default_hostname() == "mail.example.com"
 
-
-def test_load_mynetworks_loopback_not_duplicated(env):
-    env("MYNETWORKS", "127.0.0.0/8,10.0.0.0/8")
-    nets = load().mynetworks
-    assert nets.count("127.0.0.0/8") == 1 and nets.count("::1/128") == 1
-
-
-@pytest.mark.parametrize("v", ["10.0.0.0/8;reject", "x", "10.0.0.0/8 $myhostname", "{a}"])
-def test_load_invalid_mynetworks_raises(env, v):
-    env("MYNETWORKS", v)
-    with pytest.raises(SystemExit, match="MYNETWORKS"):
-        load()
+    def boom():
+        raise OSError("kein DNS")
+    monkeypatch.setattr(config.socket, "getfqdn", boom)
+    assert config.default_hostname() == "smtp-relay.localdomain"
 
 
 def test_load_relays_seed(env):
@@ -182,35 +182,42 @@ def test_load_relays_seed(env):
 
 
 @pytest.mark.parametrize("v", ["mx{1}.example.net", "mx.example.net:99999", "a b:25x", "mx$x", "mx.example.net=zzz"])
-def test_load_invalid_relay_raises(env, v):
+def test_load_invalid_relay_skipped_with_warning(env, caplog, v):
+    """Ein Tippfehler in RELAYS verhindert den Start nicht; die gültigen Einträge bleiben."""
     env("RELAYS", v)
-    with pytest.raises(ValueError):
-        load()
+    assert load().relays_seed == [] or v == "a b:25x"
+    env("RELAYS", f"mx8.example.net,{v} mx9.example.net:2525")
+    hosts = [r["host"] for r in load().relays_seed]
+    assert hosts[0] == "mx8.example.net" and hosts[-1] == "mx9.example.net"
+    assert "RELAYS" in caplog.text and "übersprungen" in caplog.text
 
 
-@pytest.mark.parametrize("v,want", [("ipv4", "ipv4"), ("ipv6", "ipv6"), ("all", "all"), ("both", "all"),
-                                    ("ipv4\nmynetworks = 0.0.0.0/0", "all"), ("", "all"), ("IPV4", "all")])
-def test_load_inet_protocols_whitelist(env, v, want):
-    env("INET_PROTOCOLS", v)
-    assert load().inet_protocols == want
+def test_version_matches_setup_script():
+    import pathlib
+    import re
+    from smtplb import __version__
+    text = (pathlib.Path(__file__).parents[2] / "setup.sh").read_text(encoding="utf-8")
+    assert re.search(r'^SETUP_VERSION="(.+)"$', text, re.M)[1] == __version__
 
 
 def test_load_ports_and_misc(env):
     env("SMTP_PORT", "2525"); env("SUBMISSION_PORT", "2587"); env("HTTP_PORT", "9000")
-    env("DNS_PORT", "5353"); env("HTTP_BIND", "127.0.0.1"); env("MESSAGE_SIZE_LIMIT", "1000"); env("ADMIN_USER", "root")
-    env("TRUSTED_PROXIES", "10.0.0.1, 10.0.0.2")
+    env("DNS_PORT", "5353"); env("HTTP_BIND", "127.0.0.1")
     c = load()
     assert (c.smtp_port, c.submission_port, c.http_port, c.http_bind) == (2525, 2587, 9000, "127.0.0.1")
     assert c.dns_port == 5353
-    assert c.message_size_limit == 1000 and c.admin_user == "root"
-    assert c.trusted_proxies == ["10.0.0.1", "10.0.0.2"]
 
 
-@pytest.mark.parametrize("key", ["SMTP_PORT", "SUBMISSION_PORT", "HTTP_PORT", "DNS_PORT", "MESSAGE_SIZE_LIMIT"])
-def test_load_non_numeric_ints_raise(env, key):
+@pytest.mark.parametrize("key", ["SMTP_PORT", "SUBMISSION_PORT", "HTTP_PORT", "DNS_PORT"])
+def test_load_non_numeric_ports_raise(env, key):
     env(key, "abc")
     with pytest.raises(ValueError):
         load()
+
+
+def test_load_invalid_size_limit_env_does_not_break_load(env):
+    env("MESSAGE_SIZE_LIMIT", "abc")          # wird erst von settings.init() geprüft (Warnung)
+    assert load().message_size_limit == 52428800
 
 
 def test_config_paths(tmp_path):
@@ -224,11 +231,10 @@ def test_config_paths(tmp_path):
 
 # ---------- Zusammenspiel: nichts Gefährliches erreicht main.cf ----------
 def test_hostile_values_never_reach_main_cf(env):
-    env("MAIL_HOSTNAME", "relay.example.org")
-    env("MYNETWORKS", "10.0.0.0/8")
     env("RELAYS", "mx1.example.net")
     c = load()
     c.hostname = "relay.example.org"
+    c.mynetworks = c.mynetworks + ["10.0.0.0/8", "2001:db8::/32"]
     relays = [{"id": 1, "host": r["host"], "port": r["port"], "active": 1, "blocked": 0, "healthy": 1}
               for r in c.relays_seed]
     text = render_main_cf(c, relays)
@@ -265,31 +271,5 @@ def test_zone_ids_rejected_in_relay_ip(spec):
         parse_relay_spec(spec)
 
 
-@pytest.mark.parametrize("value,ok", [
-    ("10.0.0.0/8", True), ("0.0.0.0/7", False), ("0.0.0.0/0", False), ("128.0.0.0/1", False),
-    ("2001:db8::/32", True), ("2000::/3", False), ("::/0", False), ("2001:db8::/31", False),
-    ("10.0.0.0/8, 0.0.0.0/1", False),
-])
-def test_mynetworks_minimum_prefix(env, value, ok):
-    env("MYNETWORKS", value)
-    if ok:
-        assert value.split(",")[0] in load().mynetworks
-    else:
-        with pytest.raises(SystemExit, match="zu groß"):
-            load()
-
-
 def test_parse_networks_without_min_prefix_still_accepts_big_nets():
-    assert parse_networks("0.0.0.0/0") == ["0.0.0.0/0"]                 # nur load() prüft MYNETWORKS
-
-
-def test_trusted_proxies_cidr(env):
-    env("TRUSTED_PROXIES", "172.18.0.0/16, 10.0.0.1 fd00::/8 ::1")
-    assert load().trusted_proxies == ["172.18.0.0/16", "10.0.0.1", "fd00::/8", "::1"]
-
-
-@pytest.mark.parametrize("value", ["caddy", "10.0.0.1%eth0", "10.0.0.0/33"])
-def test_trusted_proxies_invalid(env, value):
-    env("TRUSTED_PROXIES", value)
-    with pytest.raises(SystemExit, match="TRUSTED_PROXIES"):
-        load()
+    assert parse_networks("0.0.0.0/0") == ["0.0.0.0/0"]       # erst settings.parse_mynetworks prüft

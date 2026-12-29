@@ -9,8 +9,29 @@ MAX_LINE = 1024
 SIZE_RE = re.compile(r"^SIZE(?:\s+(\d+))?\s*$", re.I)
 
 
+FAMILIES = {"ipv4": socket.AF_INET, "ipv6": socket.AF_INET6}
+
+
+def _connect(host, port, timeout, protocols):
+    """Nur über die IP-Protokolle, die auch Postfix benutzt (inet_protocols)."""
+    family = FAMILIES.get(protocols)
+    if family is None:
+        return socket.create_connection((host, port), timeout=timeout)
+    try:
+        infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise OSError(f"keine Adresse für die eingestellten IP-Protokolle (nur {protocols}): {e}")
+    err = None
+    for info in infos:
+        try:
+            return socket.create_connection((info[4][0], port), timeout=timeout)
+        except OSError as e:
+            err = e
+    raise err or OSError("keine Adresse")
+
+
 def probe(host: str, port: int, helo: str, timeout: float = 10.0,
-          deadline: float | None = None) -> tuple[bool, str, str, int]:
+          deadline: float | None = None, protocols: str = "all") -> tuple[bool, str, str, int]:
     """-> (ok, meldung, ip, size). size = per EHLO angekündigte Maximalgröße (0 = unbekannt).
 
     `deadline` (Sekunden, Standard 2*timeout) begrenzt die ganze Prüfung: ein Relay, das
@@ -19,7 +40,7 @@ def probe(host: str, port: int, helo: str, timeout: float = 10.0,
     total = deadline if deadline is not None else 2 * timeout
     end = time.monotonic() + total
     try:
-        with socket.create_connection((host, port), timeout=min(timeout, total)) as s:
+        with _connect(host, port, min(timeout, total), protocols) as s:
             ip = s.getpeername()[0]
             # harte Grenze: nach Ablauf wird die Verbindung von außen geschlossen
             killer = threading.Timer(max(0.0, end - time.monotonic()), _shutdown, (s,))

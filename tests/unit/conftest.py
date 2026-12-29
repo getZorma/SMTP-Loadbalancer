@@ -23,6 +23,7 @@ class StubPostfix:
         self.queue_count_value = 0
         self.flushed = 0
         self.rotated = 0
+        self.start_failed = False
 
     def apply(self, relays, relay_tls="may"):
         self.applied.append([dict(r) for r in relays])

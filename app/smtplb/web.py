@@ -12,7 +12,8 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth, dnsbl, dovecot
+from . import __version__, auth, dnsbl, dovecot, settings
+from .logparse import CLIENT_BUCKETS, REASONS, SERVICES
 from .config import parse_ip, valid_host
 from .core import label
 from .postfix import TLS_LEVELS, size_limit
@@ -93,12 +94,16 @@ def create_app(cfg, db, core) -> FastAPI:
     warned = []
     _nets = {}
 
-    def trusted():
-        key = tuple(cfg.trusted_proxies)
+    def nets_for(proxies) -> list:
+        key = tuple(proxies)
         if key not in _nets:
-            _nets.clear()
+            if len(_nets) > 4:
+                _nets.clear()
             _nets[key] = [ipaddress.ip_network(p, strict=False) for p in key]
         return _nets[key]
+
+    def trusted():
+        return nets_for(cfg.trusted_proxies)    # liest die aktuelle Einstellung bei jeder Anfrage
 
     def _addr(value: str):
         try:
@@ -107,20 +112,24 @@ def create_app(cfg, db, core) -> FastAPI:
             return None
         return a.ipv4_mapped if a.version == 6 and a.ipv4_mapped else a
 
+    def is_trusted(peer, nets) -> bool:
+        return peer is not None and any(peer in n for n in nets if n.version == peer.version)
+
     def client_ip(request: Request) -> str:
         ip = request.client.host if request.client else "?"
         fwd = request.headers.get("x-forwarded-for", "")
         if not fwd:
             return ip
         peer = _addr(ip)
-        if peer is not None and any(peer in n for n in trusted() if n.version == peer.version):
+        if is_trusted(peer, trusted()):
             last = _addr(fwd.split(",")[-1].strip())
             return str(last) if last is not None else ip
         if not warned:
             warned.append(1)
-            log.warning("X-Forwarded-For von %s, das nicht in TRUSTED_PROXIES steht – alle Clients "
-                        "erscheinen dann mit der IP des Proxys (Login-Bremse sperrt alle gemeinsam). "
-                        "TRUSTED_PROXIES in .env prüfen.", ip)
+            log.warning("X-Forwarded-For von %s, das nicht unter den vertrauten Proxys steht – alle "
+                        "Clients erscheinen dann mit der IP des Proxys (Login-Bremse sperrt alle "
+                        "gemeinsam). Im Dashboard unter Einstellungen > Server > Vertraute Proxys "
+                        "prüfen (trusted_proxies).", ip)
         return ip
 
     def user(request: Request) -> str:
@@ -155,7 +164,9 @@ def create_app(cfg, db, core) -> FastAPI:
     # ---------- Anmeldung ----------
     @app.get("/api/health")
     def api_health():
-        return {"ok": True, "app": "smtplb", "version": __version__, "hostname": cfg.hostname}
+        # settings_in_db: Hostname, Netze … liegen in der DB – setup.sh entfernt sie dann aus .env
+        return {"ok": True, "app": "smtplb", "version": __version__, "hostname": cfg.hostname,
+                "settings_in_db": True}
 
     @app.get("/api/me")
     def me(request: Request):
@@ -236,8 +247,10 @@ def create_app(cfg, db, core) -> FastAPI:
                 "share_h24": (c.get("h24", {}).get("sent", 0) / total["h24"]) if total["h24"] else 0,
                 "last_error": dict(last_err) if last_err else None,
             })
-        rejected = db.one("SELECT COUNT(*) c FROM deliveries INDEXED BY deliveries_ts_rs "
-                          "WHERE ts>=? AND status='rejected'", (now - 86400,))["c"]
+        # genaue Zahl (Detailzeilen sind je Client und Stunde begrenzt); dieselben 24 Stunden-Buckets
+        # wie /api/rejections?range=24h
+        rejected = db.one("SELECT COALESCE(SUM(count), 0) c FROM agg_reject WHERE hour>=?",
+                          (buckets(RANGES["24h"])[0][0],))["c"]
         return {
             "relays": out, "now": now, "queue": core.postfix.queue_count(),
             "message_size_limit": size_limit(cfg, relays),
@@ -248,6 +261,10 @@ def create_app(cfg, db, core) -> FastAPI:
             "dnsbl_enabled": bool(db.get_int("dnsbl_enabled", 1)),
             "dnsbl_auto_block": bool(db.get_int("dnsbl_auto_block", 1)),
             "dnsbl_threshold": db.get_int("dnsbl_threshold", 1),
+            # für die Hinweise bei der Ersteinrichtung (keine Relays / niemand darf einliefern)
+            "mynetworks": settings.get(cfg, "mynetworks"),
+            "smtp_users": db.one("SELECT COUNT(*) c FROM smtp_users")["c"],
+            "smtp_port": cfg.smtp_port, "submission_port": cfg.submission_port,
         }
 
     # ---------- Relays ----------
@@ -354,12 +371,8 @@ def create_app(cfg, db, core) -> FastAPI:
         return {"ok": True}
 
     # ---------- Statistik ----------
-    @app.get("/api/stats")
-    def stats(range: str = "24h", relay: int | None = None, who: str = Depends(user)):
-        check_relay_param(relay)
-        span = RANGES.get(range)
-        if not span:
-            raise HTTPException(400, "Zeitraum ungültig")
+    def buckets(span: int) -> tuple[list[int], int, bool]:
+        """-> (Bucket-Anfänge, Ende, täglich?). Bis 7 Tage stündlich, darüber je Kalendertag."""
         now = int(time.time())
         daily = span > 7 * 86400
         if daily:
@@ -371,18 +384,31 @@ def create_app(cfg, db, core) -> FastAPI:
         else:
             end = now - now % 3600 + 3600
             starts = list(range_(end - span, end, 3600))
+        return starts, end, daily
+
+    def like_pattern(q: str) -> str:
+        esc = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return "%" + esc + "%"
+
+    @app.get("/api/stats")
+    def stats(range: str = "24h", relay: int | None = None, who: str = Depends(user)):
+        check_relay_param(relay)
+        span = RANGES.get(range)
+        if not span:
+            raise HTTPException(400, "Zeitraum ungültig")
+        starts, end, daily = buckets(span)
         since = starts[0]
         where, args = "hour>=?", [since]
         if relay is not None:
             where += " AND relay_id=?"
             args.append(relay)
-        buckets = {s: {"t": s, "sent": 0, "deferred": 0, "bounced": 0, "rejected": 0} for s in starts}
+        per_bucket = {s: {"t": s, "sent": 0, "deferred": 0, "bounced": 0, "rejected": 0} for s in starts}
         import bisect
         for row in db.q(f"SELECT hour, status, SUM(count) c FROM agg_hour WHERE {where} "
                         "GROUP BY hour, status", args):
             i = bisect.bisect_right(starts, row["hour"]) - 1
-            if i >= 0 and row["status"] in buckets[starts[i]]:
-                buckets[starts[i]][row["status"]] += row["c"]
+            if i >= 0 and row["status"] in per_bucket[starts[i]]:
+                per_bucket[starts[i]][row["status"]] += row["c"]
 
         def top(col, table="agg_hour", w=where, a=args, extra=""):
             return [dict(r) for r in db.q(
@@ -405,7 +431,7 @@ def create_app(cfg, db, core) -> FastAPI:
                      for r in top("relay_id") if r["name"] != 0] if relay is None else []
         return {
             "range": range, "bucket": "day" if daily else "hour", "since": since, "until": end,
-            "timeline": [buckets[s] for s in starts], "totals": totals,
+            "timeline": [per_bucket[s] for s in starts], "totals": totals,
             "senders": top("sender_domain"), "recipients": top("rcpt_domain"),
             "clients": top("client", "agg_client", "hour>=?", [since], ", sasl_user")
             if relay is None else [],
@@ -414,18 +440,20 @@ def create_app(cfg, db, core) -> FastAPI:
 
     @app.get("/api/deliveries")
     def deliveries(status: str = "", q: str = "", relay: int | None = None, limit: int = 200,
-                   who: str = Depends(user)):
+                   rejected: bool = True, who: str = Depends(user)):
+        """rejected=0: ohne abgelehnte Einlieferungen (eine Flut davon verdrängt sonst die Zustellungen)."""
         check_relay_param(relay)
         where, args = ["1=1"], []
         if status in ("sent", "deferred", "bounced", "rejected"):
             where.append("status=?"); args.append(status)
         elif status == "problems":
             where.append("status!='sent'")
+        if not rejected:
+            where.append("status!='rejected'")
         if relay is not None:
             where.append("relay_id=?"); args.append(relay)
         if q.strip():
-            esc = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            like = "%" + esc + "%"
+            like = like_pattern(q)
             where.append("(sender_domain LIKE ? ESCAPE '\\' OR rcpt_domain LIKE ? ESCAPE '\\' OR "
                          "client LIKE ? ESCAPE '\\' OR sasl_user LIKE ? ESCAPE '\\' OR "
                          "qid LIKE ? ESCAPE '\\' OR LOWER(detail) LIKE ? ESCAPE '\\')")
@@ -436,6 +464,98 @@ def create_app(cfg, db, core) -> FastAPI:
         return {"items": [dict(r, relay=names.get(r["relay_id"], "") if r["relay_id"] else "")
                           for r in rows],
                 "detail_retention_days": db.get_int("detail_retention_days", 14)}
+
+    # ---------- Abgelehnte Einlieferungen ----------
+    @app.get("/api/rejections")
+    def rejections(range: str = "24h", reason: str = "", service: str = "", client: str = "", q: str = "",
+                   limit: int = 200, who: str = Depends(user)):
+        span = RANGES.get(range)
+        if not span:
+            raise HTTPException(400, "Zeitraum ungültig")
+        if reason and reason not in REASONS:
+            raise HTTPException(400, "Grund ungültig (erlaubt: " + ", ".join(REASONS) + ")")
+        if service and service not in SERVICES:
+            raise HTTPException(400, "Dienst ungültig (erlaubt: smtp, submission)")
+        if client and client not in CLIENT_BUCKETS:
+            try:
+                client = parse_ip(client)
+            except ValueError:
+                raise HTTPException(400, "Client ungültig (erlaubt: eine IP-Adresse, "
+                                    + ", ".join(CLIENT_BUCKETS) + ")")
+        if len(q) > 200:
+            raise HTTPException(400, "Suchbegriff zu lang")
+        starts, end, daily = buckets(span)
+        since = starts[0]
+        import bisect
+        # Zusammenfassung aus agg_reject: genaue Zahlen, unabhängig von der Begrenzung der Detailzeilen
+        by_reason = {r: 0 for r in REASONS}
+        by_service = {s: 0 for s in SERVICES}
+        timeline = {s: {"t": s, "total": 0, "reasons": {}} for s in starts}
+        for row in db.q("SELECT hour, reason, service, SUM(count) c FROM agg_reject WHERE hour>=? "
+                        "GROUP BY hour, reason, service", (since,)):
+            rsn = row["reason"] if row["reason"] in by_reason else "other"
+            by_reason[rsn] += row["c"]
+            if row["service"] in by_service:
+                by_service[row["service"]] += row["c"]
+            i = bisect.bisect_right(starts, row["hour"]) - 1
+            if i >= 0:
+                b = timeline[starts[i]]
+                b["total"] += row["c"]
+                b["reasons"][rsn] = b["reasons"].get(rsn, 0) + row["c"]
+        total = sum(by_reason.values())
+        top = db.q("SELECT client, SUM(count) total FROM agg_reject WHERE hour>=? GROUP BY client "
+                   "ORDER BY total DESC, client LIMIT 15", (since,))
+        clients = []
+        if top:
+            names = [r["client"] for r in top]
+            detail = {}
+            for row in db.q(f"SELECT client, reason, service, SUM(count) c FROM agg_reject WHERE hour>=? "
+                            f"AND client IN ({','.join('?' * len(names))}) GROUP BY client, reason, service",
+                            (since, *names)):
+                d = detail.setdefault(row["client"], {"reasons": {}, "services": set()})
+                rsn = row["reason"] if row["reason"] in by_reason else "other"
+                d["reasons"][rsn] = d["reasons"].get(rsn, 0) + row["c"]
+                if row["service"]:
+                    d["services"].add(row["service"])
+            for r in top:
+                d = detail.get(r["client"], {"reasons": {}, "services": set()})
+                main = max(d["reasons"].items(), key=lambda kv: (kv[1], -REASONS.index(kv[0])),
+                           default=("other", 0))[0]
+                last = db.one("SELECT ts FROM deliveries WHERE status='rejected' AND client=? "
+                              "ORDER BY ts DESC LIMIT 1", (r["client"],))
+                clients.append({"client": r["client"], "count": r["total"], "reason": main,
+                                "reasons": d["reasons"], "services": sorted(d["services"]),
+                                "last_ts": last["ts"] if last else None})
+        # Einzelne Ablehnungen (höchstens REJECT_ROWS_PER_HOUR je Client und Stunde gespeichert)
+        where, args = ["status='rejected'", "ts>=?"], [since]
+        if reason:
+            where.append("reason=?"); args.append(reason)
+        if service:
+            where.append("service=?"); args.append(service)
+        if client:      # genau dieser Client (q findet auch Teile: .1 in .10)
+            where.append("client=?"); args.append(client)
+        if q.strip():
+            where.append("(client LIKE ? ESCAPE '\\' OR sasl_user LIKE ? ESCAPE '\\' OR "
+                         "sender_domain LIKE ? ESCAPE '\\' OR rcpt_domain LIKE ? ESCAPE '\\' OR "
+                         "LOWER(detail) LIKE ? ESCAPE '\\')")
+            args += [like_pattern(q)] * 5
+        rows = db.q("SELECT id, ts, reason, service, client, sasl_user, sender_domain, rcpt_domain, dsn, "
+                    f"detail FROM deliveries INDEXED BY {'deliveries_rejected' if client else 'deliveries_rejected_ts'} "
+                    f"WHERE {' AND '.join(where)} "
+                    "ORDER BY ts DESC, id DESC LIMIT ?", args + [min(max(limit, 1), 1000)])
+        stored = db.one("SELECT COUNT(*) c FROM deliveries INDEXED BY deliveries_rejected_ts "
+                        "WHERE status='rejected' AND ts>=?", (since,))["c"]
+        return {
+            "range": range, "bucket": "day" if daily else "hour", "since": since, "until": end,
+            "total": total, "reasons": by_reason, "services": by_service,
+            "timeline": [timeline[s] for s in starts], "clients": clients,
+            "items": [dict(r, reason=r["reason"] if r["reason"] in by_reason else "other") for r in rows],
+            "stored": stored, "not_stored": max(0, total - stored),
+            "detail_retention_days": db.get_int("detail_retention_days", 14),
+            "retention_days": db.get_int("retention_days", 90),
+            "smtp_port": cfg.smtp_port, "submission_port": cfg.submission_port,
+            "mynetworks": settings.get(cfg, "mynetworks"),
+        }
 
     # ---------- Warteschlange ----------
     @app.get("/api/queue")
@@ -458,15 +578,35 @@ def create_app(cfg, db, core) -> FastAPI:
             v = db.get(k)
             out[k] = v if v in allowed else allowed[0]
         out["spamhaus_dqs_key_set"] = bool(db.get("spamhaus_dqs_key"))
-        out["mynetworks"] = cfg.mynetworks
-        out["message_size_limit"] = cfg.message_size_limit
+        # Server-Einstellungen (Datenbank; mynetworks ohne das immer erlaubte Loopback)
+        out.update(settings.current(cfg))
         out["message_size_limit_effective"] = size_limit(cfg, db.relays())
+        # nur lesen: stehen in .env
         out["smtp_port"], out["submission_port"] = cfg.smtp_port, cfg.submission_port
+        out["http_port"], out["http_bind"] = cfg.http_port, cfg.http_bind
         return out
 
+    def proxy_warning(request: Request, old: list, new: list) -> str | None:
+        """Kam diese Anfrage über einen bisher vertrauten Proxy, der jetzt fehlt? (erlaubt, aber
+        der Admin soll wissen, dass die Login-Bremse ab jetzt alle Clients gemeinsam zählt)"""
+        if not request.headers.get("x-forwarded-for") or not request.client:
+            return None
+        peer = _addr(request.client.host)
+        if is_trusted(peer, nets_for(old)) and not is_trusted(peer, nets_for(new)):
+            return (f"Diese Anfrage kam über den Proxy {peer}, der jetzt nicht mehr zu den vertrauten "
+                    "Proxys gehört. Ab sofort erscheinen alle Dashboard-Nutzer mit dessen IP: Fünf "
+                    "falsche Passwörter von irgendwem sperren die Anmeldung dann für alle für "
+                    "10 Minuten. War das ein Versehen, die Adresse wieder eintragen.")
+        return None
+
     @app.put("/api/settings")
-    def settings_put(body: dict = Body(...), who: str = Depends(user)):
-        changed = []
+    def settings_put(request: Request, body: dict = Body(...), who: str = Depends(user)):
+        # 1. alles prüfen (400 = nichts übernommen), 2. gemeinsam speichern, 3. Postfix anpassen
+        try:
+            server = settings.parse_changes(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        plain = {}
         for k, (lo, hi) in INT_SETTINGS.items():
             if k in body:
                 try:
@@ -475,35 +615,64 @@ def create_app(cfg, db, core) -> FastAPI:
                     raise HTTPException(400, f"{k}: Zahl erwartet")
                 if not lo <= v <= hi:
                     raise HTTPException(400, f"{k}: erlaubt ist {lo} bis {hi}")
-                if v != db.get_int(k):
-                    db.set(k, v); changed.append(f"{k}={v}")
+                plain[k] = str(v)
         for k, allowed in CHOICE_SETTINGS.items():
             if k in body:
                 v = str(body[k] or "")
                 if v not in allowed:
                     raise HTTPException(400, f"{k}: erlaubt ist {', '.join(allowed)}")
-                if v != db.get(k):
-                    db.set(k, v); changed.append(f"{k}={v}")
+                plain[k] = v
         if "dnsbl_zones" in body:
             zones = [z for z in re.split(r"[,\s]+", str(body["dnsbl_zones"] or "").lower()) if z]
             bad = [z for z in zones if not dnsbl.ZONE_RE.match(z)]
             if bad:
                 raise HTTPException(400, "Ungültige Blacklist-Zone: " + ", ".join(bad))
-            new = " ".join(dict.fromkeys(zones))
-            if new != db.get("dnsbl_zones"):
-                db.set("dnsbl_zones", new); changed.append("dnsbl_zones")
+            plain["dnsbl_zones"] = " ".join(dict.fromkeys(zones))
         if "spamhaus_dqs_key" in body:
             key = str(body["spamhaus_dqs_key"] or "").strip().lower()
             if key and not dnsbl.DQS_KEY_RE.fullmatch(key):
                 raise HTTPException(400, "Spamhaus-DQS-Key ungültig")
-            if key != db.get("spamhaus_dqs_key"):
-                db.set("spamhaus_dqs_key", key)
-                changed.append("spamhaus_dqs_key " + ("gesetzt" if key else "entfernt"))
-        if changed:
-            db.audit(who, "Einstellungen geändert", ", ".join(changed))
+            plain["spamhaus_dqs_key"] = key
+
+        def show(k, v):
+            if k == "dnsbl_zones":
+                return k
+            if k == "spamhaus_dqs_key":
+                return k + (" gesetzt" if v else " entfernt")
+            return f"{k}={v}"
+
+        with core.lock:     # kein reconcile() mit halb geänderten Werten, keine zweite Änderung dazwischen
+            old = {k: db.get(k) for k in plain}
+            plain = {k: v for k, v in plain.items() if v != old[k]}
+            diffs = settings.diff(cfg, server)
+            if not plain and not diffs:
+                return {"ok": True}
+            with db.tx():
+                for k, v in plain.items():
+                    db.set(k, v)
+                settings.store(db, diffs)
+                db.audit(who, "Einstellungen geändert", ", ".join(
+                    [show(k, v) for k, v in plain.items()]
+                    + [f"{k}: {settings.show(k, a)} → {settings.show(k, b)}" for k, a, b in diffs]))
+            settings.assign(cfg, diffs)
+            # schreibt main.cf neu und lädt Postfix neu (inet_protocols: stop + start)
             core.reconcile()
-            core.wake_dnsbl.set()
-        return {"ok": True}
+            if core.postfix.start_failed and any(k == "inet_protocols" for k, _, _ in diffs):
+                back = [(k, b, a) for k, a, b in diffs]
+                with db.tx():
+                    for k in plain:
+                        db.set(k, old[k])
+                    settings.store(db, back)
+                    db.audit("system", "Einstellungen zurückgenommen",
+                             f"Postfix startet mit inet_protocols = {cfg.inet_protocols} nicht")
+                failed = cfg.inet_protocols
+                settings.assign(cfg, back)
+                core.reconcile()
+                raise HTTPException(400, f"IP-Protokolle: Postfix startet mit „{failed}“ auf diesem Server nicht "
+                                         "(fehlt das Protokoll?). Alle Änderungen wurden zurückgenommen.")
+        core.wake_dnsbl.set()
+        warning = next((proxy_warning(request, a, b) for k, a, b in diffs if k == "trusted_proxies"), None)
+        return {"ok": True, "warning": warning} if warning else {"ok": True}
 
     # ---------- SMTP-Benutzer (Port 587) ----------
     @app.get("/api/smtp-users")

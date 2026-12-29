@@ -435,7 +435,7 @@
 
   const VIEWS = {};
   const VIEW_TITLES = {
-    uebersicht: "Übersicht", statistik: "Statistik", zustellungen: "Zustellungen",
+    uebersicht: "Übersicht", statistik: "Statistik", zustellungen: "Zustellungen", abgelehnt: "Abgelehnt",
     warteschlange: "Warteschlange", einstellungen: "Einstellungen", protokoll: "Protokoll",
   };
 
@@ -470,6 +470,8 @@
   function route(moveFocus) {
     if (!app.me || !app.me.authenticated) return;
     const { name, params } = parseHash();
+    // Gleiche Ansicht, nur andere Parameter: Ansichten mit onParams (Tabs) reagieren selbst, statt neu aufgebaut zu werden
+    if (app.ctx && app.view === name && app.ctx.onParams) { tip.hide(); app.ctx.onParams(params); return; }
     if (app.ctx) app.ctx.destroy();
     tip.hide();
     app.view = name;
@@ -678,7 +680,7 @@
           ? h("div", { class: "relays" }, data.relays.map(relayCard))
           : h("div", { class: "card" }, empty("mail", "Noch keine Relays eingerichtet",
             "Lege unter Einstellungen mindestens ein Relay an, damit Mails zugestellt werden können.",
-            h("a", { class: "btn btn-primary", href: "#/einstellungen", text: "Zu den Einstellungen" }))));
+            h("a", { class: "btn btn-primary", href: "#/einstellungen?s=relays", text: "Relay anlegen" }))));
       if (fk) { const el = body.querySelector(`[data-fk="${CSS.escape(fk)}"]`); if (el) el.focus(); }
     }
 
@@ -722,8 +724,27 @@
       }
       if (!ov.dnsbl_enabled) details.push("Blacklist-Prüfung ist ausgeschaltet");
       else if (ov.dnsbl_auto_block === false) details.push("automatische Sperre ist ausgeschaltet");
+      const hints = setupHints(ov);
+      if (hints.length && cls === "good") { cls = "warn"; ic = "warn"; }
       return h("div", { class: `summary ${cls}`, role: "status" }, h("span", { class: "s-ico" }, icon(ic)),
-        h("div", null, h("strong", { text: title }), details.length ? h("div", { class: "muted", text: details.join(" · ") }) : null));
+        h("div", null, h("strong", { text: title }), details.length ? h("div", { class: "muted", text: details.join(" · ") }) : null,
+          hints.length ? h("ul", { class: "summary-hints" }, hints) : null));
+    }
+
+    /** Ersteinrichtung bzw. Fehlkonfiguration: was fehlt, damit überhaupt Mail fließt (mit Link zur Abhilfe) */
+    function setupHints(ov) {
+      const link = (s, text) => h("a", { href: `#/einstellungen?s=${s}`, text });
+      const out = [];
+      if (!ov.relays.length) {
+        out.push(h("li", null, "Ohne Relay werden Mails angenommen, aber nicht zugestellt – sie warten in der Warteschlange. ",
+          link("relays", "Relay anlegen")));
+      }
+      // ältere Backends liefern die Felder nicht: dann keinen falschen Hinweis zeigen
+      if (Array.isArray(ov.mynetworks) && !ov.mynetworks.length && ov.smtp_users === 0) {
+        out.push(h("li", null, `Außer diesem Server selbst kann niemand Mails einliefern: Es sind keine erlaubten Netze für Port ${ov.smtp_port ?? 25} eingetragen und es gibt keinen SMTP-Benutzer für Port ${ov.submission_port ?? 587}. `,
+          link("server", "Erlaubte Netze eintragen"), " oder ", link("benutzer", "SMTP-Benutzer anlegen")));
+      }
+      return out;
     }
 
     function tile(label, value, sub, extra) {
@@ -746,7 +767,7 @@
         tile("Gesendet · 1 h", num(ov.total_h1), `${num(sum("h1", "deferred"))} zurückgestellte Zustellversuche, ${num(sum("h1", "bounced"))} unzustellbar`),
         tile("Gesendet · 24 h", num(ov.total_h24), `${num(def24)} zurückgestellte Zustellversuche, ${num(bou24)} unzustellbar`),
         tile("Abgelehnt · 24 h", num(ov.rejected_h24),
-          h("a", { href: "#/zustellungen?status=rejected", text: "Einlieferungen abgewiesen" })));
+          h("a", { href: "#/abgelehnt?range=24h", text: ov.rejected_h24 ? "Gründe und Clients ansehen" : "nichts abgewiesen" })));
     }
 
     function shareRow(label, share, sent) {
@@ -1066,7 +1087,7 @@
       const share = (v) => (all ? ` · ${NF1.format((v / all) * 100)} %` : "");
       const keyTile = (key, label, value, sub) => h("div", { class: "tile" },
         h("div", { class: "tile-label" }, key ? h("i", { class: `tile-key key-${key}` }) : null, label),
-        h("div", { class: "tile-value", text: value }), h("div", { class: "tile-sub", text: sub }));
+        h("div", { class: "tile-value", text: value }), h("div", { class: "tile-sub" }, sub));
       const rangeLabel = RANGES.find((r) => r[0] === data.range)[1];
       const relayName = state.relay ? (app.relays.find((r) => String(r.id) === state.relay) || {}).label || `Relay ${state.relay}` : "";
 
@@ -1075,7 +1096,10 @@
           keyTile("sent", "Zugestellt", num(t.sent), all ? `${share(t.sent).slice(3)} aller Vorgänge` : "noch keine Vorgänge"),
           keyTile("deferred", "Zurückgestellt", num(t.deferred), `zurückgestellte Zustellversuche (jede Wiederholung zählt)${share(t.deferred)}`),
           keyTile("bounced", "Unzustellbar", num(t.bounced), `zurückgewiesen${share(t.bounced)}`),
-          keyTile("rejected", "Abgelehnt", num(t.rejected), `bei Einlieferung${share(t.rejected)}`),
+          // Ablehnungen passieren vor der Verteilung und gehören zu keinem Relay
+          state.relay ? keyTile("rejected", "Abgelehnt", "–", "wird nicht je Relay gezählt")
+            : keyTile("rejected", "Abgelehnt", num(t.rejected), [`bei Einlieferung${share(t.rejected)} · `,
+              h("a", { href: `#/abgelehnt?range=${data.range}`, text: "Gründe" })]),
           keyTile(null, "Volumen", fmtBytes(t.bytes), "zugestellte Datenmenge")),
       ];
 
@@ -1101,9 +1125,11 @@
         disposeChart = mountTimeline(chartBox, data);
       }
 
+      // Ablehnungen zählt das Backend unter dem Sammelnamen „(abgelehnt)“ – das ist keine Domain
+      const realDomains = (items) => items.filter((it) => !(it.name === "(abgelehnt)" && it.rejected === it.total));
       const lists = [
-        ["Absenderdomains", data.senders, "sender"],
-        ["Empfängerdomains", data.recipients, "rcpt"],
+        ["Absenderdomains", realDomains(data.senders), "sender"],
+        ["Empfängerdomains", realDomains(data.recipients), "rcpt"],
       ];
       const grid = h("div", { class: "stats-grid" });
       for (const [title, items, kind] of lists) grid.appendChild(rankCard(title, items, kind));
@@ -1198,14 +1224,15 @@
     return ticks;
   }
 
-  /** Gestapeltes Säulendiagramm (SVG). Zeichnet bei Größenänderung neu. */
-  function mountTimeline(box, data) {
+  /** Gestapeltes Säulendiagramm (SVG). Zeichnet bei Größenänderung neu.
+   *  opts (optional): series, height (Zeichenfläche in px), label (aria-label), tooltip(bucket) */
+  function mountTimeline(box, data, opts = {}) {
     let lastW = 0, ro = null;
     const draw = () => {
       const W = Math.max(280, Math.floor(box.clientWidth));
       if (W === lastW) return;
       lastW = W;
-      setKids(box, buildTimeline(W, data));
+      setKids(box, buildTimeline(W, data, opts));
     };
     draw();
     if (window.ResizeObserver) {
@@ -1215,26 +1242,27 @@
     return () => { if (ro) ro.disconnect(); };
   }
 
-  function buildTimeline(W, data) {
+  function buildTimeline(W, data, opts) {
+    const series = opts.series || SERIES;
     const tl = data.timeline;
     const n = tl.length;
-    const totals = tl.map((b) => b.sent + b.deferred + b.bounced + b.rejected);
+    const totals = tl.map((b) => series.reduce((a, sr) => a + b[sr.key], 0));
     const ticks = niceTicks(Math.max(...totals, 1));
     const top = ticks[ticks.length - 1];
     const tickLabels = ticks.map((v) => compact(v));
     const ML = Math.max(28, Math.max(...tickLabels.map((t) => t.length)) * 6.6 + 10);
-    const MR = 6, MT = 8, PH = W < 520 ? 170 : 220, XB = 26;
+    const MR = 6, MT = 8, PH = opts.height || (W < 520 ? 170 : 220), XB = 26;
     const H = MT + PH + XB;
     const PW = W - ML - MR;
     const band = PW / n;
     let barW = Math.min(24, band * 0.7);
-    if (band - barW < 2) barW = Math.max(1, band - 2);
+    if (band - barW < 2 && band >= 4) barW = Math.max(1, band - 2);   // sehr schmale Bänder: 70 % statt Haarlinie
     const scale = PH / top;
     const y0 = MT + PH;
     const GAP = 2;
 
     const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img", tabindex: "0",
-      "aria-label": `Gestapeltes Säulendiagramm, ${n} ${data.bucket === "hour" ? "Stunden" : "Tage"}. Pfeiltasten wählen einen Zeitpunkt; Werte auch über „Tabelle“.` });
+      "aria-label": `${opts.label || "Gestapeltes Säulendiagramm"}, ${n} ${data.bucket === "hour" ? "Stunden" : "Tage"}. Pfeiltasten wählen einen Zeitpunkt; Werte auch über „Tabelle“.` });
 
     // Raster + Y-Achse
     const grid = s("g");
@@ -1296,7 +1324,7 @@
       const xBand = ML + band * i;
       g.appendChild(s("rect", { class: "hover-band", x: xBand, y: MT, width: band, height: PH }));
       const x = xBand + (band - barW) / 2;
-      const segs = SERIES.map((sr) => ({ key: sr.key, v: b[sr.key] })).filter((sg) => sg.v > 0);
+      const segs = series.map((sr) => ({ key: sr.key, v: b[sr.key] })).filter((sg) => sg.v > 0);
       let y = y0;
       segs.forEach((sg, k) => {
         const hFull = sg.v * scale;
@@ -1309,7 +1337,7 @@
           const d = `M${x},${y}V${yt + r}Q${x},${yt} ${x + r},${yt}H${x + barW - r}Q${x + barW},${yt} ${x + barW},${yt + r}V${y}Z`;
           g.appendChild(s("path", { class: `fill-${sg.key}`, d }));
         } else {
-          g.appendChild(s("rect", { class: `fill-${sg.key}`, x, y: y - hFull + GAP, width: barW, height: hDraw }));
+          g.appendChild(s("rect", { class: `fill-${sg.key}`, x, y: y - hDraw, width: barW, height: hDraw }));
         }
         y = yTop;
       });
@@ -1323,6 +1351,7 @@
     let hot = -1;
     const content = (i) => {
       const b = tl[i];
+      if (opts.tooltip) return opts.tooltip(b);
       return ttRows(bucketTitle(b.t, data.bucket, true),
         SERIES.map((sr) => ({ key: sr.key, label: sr.label, value: b[sr.key] })), totals[i]);
     };
@@ -1360,9 +1389,16 @@
   // Ansicht: Zustellungen
   // ====================================================================================
   const DFILTER = [["", "Alle"], ["problems", "Nur Probleme"], ["sent", "Zugestellt"], ["deferred", "Zurückgestellt"],
-    ["bounced", "Unzustellbar"], ["rejected", "Abgelehnt"]];
+    ["bounced", "Unzustellbar"]];
 
   VIEWS.zustellungen = (main, params, ctx) => {
+    // Der frühere Statusfilter „Abgelehnt“ ist jetzt eine eigene Ansicht: alte Links weiterleiten
+    if (params.get("status") === "rejected") {
+      const p = new URLSearchParams({ range: "30d" });
+      if (params.get("q")) p.set("q", params.get("q"));
+      location.replace(`#/abgelehnt?${p}`);
+      return;
+    }
     const state = {
       status: DFILTER.some((f) => f[0] === params.get("status")) ? params.get("status") : "",
       q: params.get("q") || "",
@@ -1388,12 +1424,13 @@
     const refreshBtn = h("button", { type: "button", class: "btn" }, icon("refresh"), "Aktualisieren");
     refreshBtn.addEventListener("click", busyButton(refreshBtn, () => load()));
     const content = h("div", { class: "card" }, loading());
-    main.append(pageHead("Zustellungen", "Einzelne Zustellversuche und abgelehnte Einlieferungen, neueste zuerst", [refreshBtn]),
+    main.append(pageHead("Zustellungen", "Einzelne Zustellversuche, neueste zuerst", [refreshBtn]),
       h("div", { class: "toolbar" },
         segmented(DFILTER, state.status, (v) => { state.status = v; sync(); load(); }, "Status"),
         h("div", { class: "search grow" }, icon("search"), search), relaySel, limitSel),
-      h("p", { class: "hint toolbar-help", id: "deliv-search-help",
+      h("p", { class: "hint toolbar-help" }, h("span", { id: "deliv-search-help",
         text: "Die Suche findet Teile von Absender- und Empfängerdomain, Client-IP, Login, Queue-ID und dem Text der SMTP-Antwort (z. B. „Greylisting“, „5.7.1“ oder einen Blacklist-Namen)." }),
+        " Sie findet auch abgelehnte Einlieferungen; ohne Suche stehen diese nur unter ", h("a", { href: "#/abgelehnt", text: "Abgelehnt" }), "."),
       content);
 
     if (!app.relays.length) {
@@ -1411,7 +1448,9 @@
       try {
         const q = new URLSearchParams({ limit: state.limit });
         if (state.status) q.set("status", state.status);
+        // ohne Suche ohne Ablehnungen: Eine Flut davon würde die Zustellungen aus der Liste verdrängen
         if (state.q) q.set("q", state.q);
+        else q.set("rejected", "0");
         if (state.relay) q.set("relay", state.relay);
         const d = await api("GET", `/api/deliveries?${q}`);
         if (!ctx.alive || my !== seq) return;
@@ -1446,7 +1485,8 @@
       }
       const rows = items.map((it) => h("tr", null,
         h("td", { class: "nowrap num", title: fmtFull(it.ts), text: fmtWhen(it.ts, true) }),
-        h("td", { class: "nowrap" }, badge(DSTATUS, it.status, true), it.dsn ? h("span", { class: "sub mono", text: it.dsn }) : null),
+        h("td", { class: "nowrap" }, badge(DSTATUS, it.status, true), it.dsn ? h("span", { class: "sub mono", text: it.dsn }) : null,
+          it.status === "rejected" && it.reason ? h("a", { class: "sub reason-link", href: rejectionLink(it), text: reasonInfo(it.reason).label }) : null),
         h("td", { class: "wrap", text: it.sender_domain }),
         h("td", { class: "wrap", text: it.rcpt_domain }),
         h("td", { class: "host" }, it.relay ? it.relay : h("span", { class: "faint", text: it.status === "rejected" ? "–" : "unbekannt" })),
@@ -1456,6 +1496,331 @@
       const tbl = tableEl(["Zeit", "Status", "Absender", "Empfänger", "Relay", "Client", { t: "Verzögerung", cls: "r" }, "Antwort"], rows);
       tbl.firstChild.classList.add("tbl-deliv");
       setKids(content, h("div", { class: "table-scroll" }, tbl), foot);
+    }
+
+    load();
+  };
+
+  // ====================================================================================
+  // Ansicht: Abgelehnt
+  // ====================================================================================
+  // Gründe aus dem Backend (REASONS in logparse.py). fix: Einstellungsabschnitt, in dem sich das beheben lässt
+  const REASON = {
+    not_whitelisted: { label: "IP nicht freigegeben", icon: "ban", fix: ["server", "Erlaubte Netze öffnen"],
+      text: (p) => `Der Client steht nicht in den erlaubten Netzen für Port ${p.smtp}. Darf er einliefern, seine IP dort eintragen.` },
+    auth_failed: { label: "Falsche Zugangsdaten", icon: "key", fix: ["benutzer", "SMTP-Benutzer öffnen"],
+      text: () => "Benutzername oder Passwort war falsch. Bei eigenen Geräten die Zugangsdaten prüfen, bei fremden IPs sind es meist Rateversuche." },
+    auth_required: { label: "Anmeldung erforderlich", icon: "lock", fix: ["benutzer", "SMTP-Benutzer öffnen"],
+      text: () => "Der Client wollte ohne Anmeldung senden. Im Gerät oder Programm die Zugangsdaten eines SMTP-Benutzers hinterlegen." },
+    tls_required: { label: "TLS erforderlich", icon: "shield",
+      text: (p) => `Der Client hat die Verbindung nicht verschlüsselt. Im Gerät oder Programm STARTTLS für Port ${p.submission} einschalten.` },
+    too_large: { label: "Mail zu groß", icon: "mail", fix: ["server", "Maximale Mailgröße öffnen"],
+      text: () => "Die Mail überschreitet die erlaubte Größe. Kleiner senden oder das Limit anheben, soweit die Relays es zulassen." },
+    invalid_address: { label: "Ungültige Adresse", icon: "edit",
+      text: () => "Absender- oder Empfängeradresse ist fehlerhaft geschrieben. Die Adresse im sendenden Programm korrigieren." },
+    rate_limited: { label: "Zu viele Verbindungen", icon: "clock",
+      text: () => "Der Client hat zu viele Verbindungen auf einmal geöffnet. Im sendenden Programm weniger parallele Verbindungen einstellen." },
+    other: { label: "Sonstiges", icon: "info",
+      text: () => "Keinem bekannten Grund zugeordnet. Die Ursache steht im Antworttext der einzelnen Ablehnungen." },
+  };
+  function reasonInfo(code) {
+    return Object.hasOwn(REASON, code) ? REASON[code]
+      : { label: `Unbekannter Grund (${code || "leer"})`, icon: "info",
+        text: () => "Diesen Grund kennt das Dashboard noch nicht. Die Ursache steht im Antworttext der einzelnen Ablehnungen." };
+  }
+  const isIp = (v) => /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f.]*:[0-9a-f:.]*)$/i.test(v);
+  /** Sammelposten statt einer Client-IP (CLIENT_BUCKETS in logparse.py) */
+  const CLIENT_BUCKETS = { "(weitere)": "weitere Clients", "(unbekannt)": "Client unbekannt" };
+  const isClient = (v) => !!v && (isIp(v) || Object.hasOwn(CLIENT_BUCKETS, v));
+  const clientName = (v) => (Object.hasOwn(CLIENT_BUCKETS, v) ? CLIENT_BUCKETS[v] : v);
+
+  /** Link auf die Ansicht „Abgelehnt“ mit dem kleinsten Zeitraum, der den Eintrag sicher enthält */
+  function rejectionLink(it) {
+    const age = nowSec() - it.ts;
+    const range = age < 23 * 3600 ? "24h" : age < 6 * 86400 ? "7d" : age < 29 * 86400 ? "30d" : "90d";
+    const p = new URLSearchParams({ range, reason: it.reason });
+    if (isClient(it.client)) p.set("client", it.client);
+    return `#/abgelehnt?${p}`;
+  }
+
+  /** In die Zwischenablage; ohne HTTPS gibt es navigator.clipboard nicht, dann über ein Hilfsfeld */
+  async function copyIp(ip) {
+    let ok = false;
+    try { await navigator.clipboard.writeText(ip); ok = true; } catch (e) {
+      const back = document.activeElement;
+      const ta = h("textarea", { class: "sr-only", readonly: true, "aria-hidden": "true", value: ip });
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch (e2) { /* unten gemeldet */ }
+      ta.remove();
+      if (back) back.focus({ preventScroll: true });
+    }
+    if (ok) toast("ok", "IP kopiert", ip);
+    else toast("info", "Kopieren nicht möglich", `Bitte von Hand markieren und kopieren: ${ip}`);
+  }
+
+  VIEWS.abgelehnt = (main, params, ctx) => {
+    const LIMITS = [["100", "100 Einträge"], ["200", "200 Einträge"], ["500", "500 Einträge"], ["1000", "1000 Einträge"]];
+    const CLIENTS_SHORT = 6;
+    const state = {
+      range: RANGES.some((r) => r[0] === params.get("range")) ? params.get("range") : "24h",
+      reason: /^[a-z0-9_]{1,40}$/.test(params.get("reason") || "") ? params.get("reason") : "",
+      service: ["smtp", "submission"].includes(params.get("service")) ? params.get("service") : "",
+      client: isClient(params.get("client")) ? params.get("client") : "",
+      q: (params.get("q") || "").slice(0, 200),
+      limit: LIMITS.some((l) => l[0] === params.get("limit")) ? params.get("limit") : "200",
+      table: params.get("view") === "table",
+    };
+    const sync = () => {
+      const p = new URLSearchParams();
+      if (state.range !== "24h") p.set("range", state.range);
+      for (const k of ["reason", "service", "client", "q"]) if (state[k]) p.set(k, state[k]);
+      if (state.limit !== "200") p.set("limit", state.limit);
+      if (state.table) p.set("view", "table");
+      setParams(p);
+    };
+
+    let data = null, seq = 0, allClients = false, disposeChart = null;
+    const dropChart = () => { if (disposeChart) { disposeChart(); disposeChart = null; } };
+    ctx.onCleanup(dropChart);
+
+    const refreshBtn = h("button", { type: "button", class: "btn" }, icon("refresh"), "Aktualisieren");
+    refreshBtn.addEventListener("click", busyButton(refreshBtn, () => load()));
+
+    // Filter der Liste
+    const search = h("input", { type: "search", value: state.q, maxlength: "200", placeholder: "IP, Login, Domain, Antworttext",
+      "aria-label": "Suche in Client-IP, Login, Domains und Antworttext", autocomplete: "off", spellcheck: "false" });
+    let deb;
+    search.addEventListener("input", () => { clearTimeout(deb); deb = setTimeout(() => { state.q = search.value.trim(); sync(); load(); }, 300); });
+    ctx.onCleanup(() => clearTimeout(deb));
+    const reasonSel = selectEl(reasonOptions(), state.reason, (v) => setFilter({ reason: v }), "Grund");
+    const serviceSeg = segmented([["", "Alle Ports"], ["smtp", "Port 25"], ["submission", "Port 587"]], state.service,
+      (v) => setFilter({ service: v }), "Port");
+    const limitSel = selectEl(LIMITS, state.limit, (v) => setFilter({ limit: v }), "Anzahl");
+
+    const summaryBox = h("div", null, loading());
+    const context = h("div");
+    const list = h("div", { class: "card" });
+    const listSec = h("section", { class: "rej-list", "aria-label": "Einzelne Ablehnungen", hidden: true },
+      h("div", { class: "section-title" }, h("h2", { text: "Einzelne Ablehnungen" })),
+      h("div", { class: "toolbar" }, reasonSel, serviceSeg, h("div", { class: "search grow" }, icon("search"), search), limitSel),
+      context, list);
+    main.append(pageHead("Abgelehnt", "Einlieferungen, die dieser Server nicht angenommen hat, und warum", [refreshBtn]),
+      h("div", { class: "toolbar" }, segmented(RANGES, state.range, (v) => { state.range = v; sync(); load(); }, "Zeitraum")),
+      summaryBox, listSec);
+
+    function reasonOptions() {
+      const codes = new Set([...Object.keys(REASON), ...Object.keys((data && data.reasons) || {})]);
+      if (state.reason) codes.add(state.reason);
+      return [["", "Alle Gründe"], ...[...codes].map((c) => [c, reasonInfo(c).label])];
+    }
+
+    /** Filter setzen und Bedienelemente nachziehen. show: zur Liste scrollen, falls sie außerhalb des Bildes liegt */
+    async function setFilter(change, show) {
+      clearTimeout(deb);
+      Object.assign(state, change);
+      fillSelect(reasonSel, reasonOptions(), state.reason);
+      search.value = state.q;
+      for (const b of serviceSeg.children) b.setAttribute("aria-pressed", String(b.dataset.v === state.service));
+      sync();
+      await load();
+      if (show && ctx.alive && !listSec.hidden && listSec.getBoundingClientRect().top > window.innerHeight * 0.6) {
+        listSec.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+      }
+    }
+    const resetFilter = () => setFilter({ reason: "", service: "", client: "", q: "" });
+
+    async function load() {
+      const my = ++seq;
+      const boxes = [summaryBox, listSec];
+      if (data) boxes.forEach((b) => b.classList.add("is-refreshing"));
+      try {
+        const q = new URLSearchParams({ range: state.range, limit: state.limit });
+        for (const k of ["reason", "service", "client", "q"]) if (state[k]) q.set(k, state[k]);
+        const d = await api("GET", `/api/rejections?${q}`);
+        if (!ctx.alive || my !== seq) return;
+        data = d;
+        render();
+      } catch (e) {
+        if (!ctx.alive || my !== seq || e.status === 401) return;
+        // Link mit einem Grund oder Client, den der Server nicht kennt
+        if (e.status === 400 && (state.client || (state.reason && !Object.hasOwn(REASON, state.reason)))) {
+          resetFilter();
+          return;
+        }
+        data = null;
+        dropChart();
+        tip.hide();
+        listSec.hidden = true;
+        setKids(summaryBox, errorBox(e, load));
+      } finally {
+        if (my === seq) boxes.forEach((b) => b.classList.remove("is-refreshing"));
+      }
+    }
+
+    const ports = () => ({ smtp: (data && data.smtp_port) || 25, submission: (data && data.submission_port) || 587 });
+    const portOf = (service) => ports()[service] || "–";
+    const sorted = (reasons) => Object.entries(reasons || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+
+    function render() {
+      const active = document.activeElement;
+      const fk = active && main.contains(active) ? active.dataset.fk : null;
+      dropChart();
+      tip.hide();
+      const none = !data.total && !(data.items || []).length;
+      listSec.hidden = none;
+      if (none) {
+        setKids(summaryBox, h("div", { class: "card" }, empty("ok", "Keine abgelehnten Einlieferungen im gewählten Zeitraum",
+          "Weist der Server eine Einlieferung ab, erscheint sie hier mit Grund und Client-IP.")));
+        return;
+      }
+      for (const b of serviceSeg.children) if (b.dataset.v) b.textContent = `Port ${portOf(b.dataset.v)}`;
+      fillSelect(reasonSel, reasonOptions(), state.reason);
+      const chartBox = h("div", { class: "chart" });
+      setKids(summaryBox, h("div", { class: "rej-grid" }, reasonCard(), h("div", { class: "rej-side" }, timelineCard(chartBox), clientCard())));
+      if (!state.table) mountChart(chartBox);
+      renderList();
+      if (fk) { const el = main.querySelector(`[data-fk="${CSS.escape(fk)}"]`); if (el) el.focus({ preventScroll: true }); }
+    }
+
+    function reasonCard() {
+      const rows = sorted(data.reasons);
+      const max = Math.max(...rows.map((r) => r[1]), 1);
+      const missing = Object.keys(data.reasons || {}).filter((c) => !data.reasons[c]);
+      const p = ports(), sv = data.services || {};
+      const items = rows.map(([code, n]) => {
+        const info = reasonInfo(code);
+        const on = state.reason === code;
+        const fill = h("i");
+        fill.style.width = `${(n / max) * 100}%`;
+        return h("li", { class: on ? "on" : null },
+          h("button", { type: "button", class: "rej-reason", "aria-pressed": String(on), dataset: { fk: `reason-${code}` },
+            title: on ? "Filter aufheben" : "Liste nach diesem Grund filtern", onclick: () => setFilter({ reason: on ? "" : code }, !on) },
+          h("span", { class: "rej-name" }, icon(info.icon), info.label),
+          h("span", { class: "rej-count" }, h("b", { text: num(n) }), h("span", { class: "muted", text: fmtPct(n / (data.total || 1)) })),
+          h("span", { class: "rej-bar", "aria-hidden": "true" }, fill)),
+          h("p", { class: "hint" }, info.text(p), info.fix ? [" ", h("a", { href: `#/einstellungen?s=${info.fix[0]}`, text: info.fix[1] })] : null));
+      });
+      return h("section", { class: "card", "aria-label": "Gründe" },
+        h("div", { class: "card-head" }, h("h2", { text: "Gründe" }),
+          h("span", { class: "muted", text: `${num(data.total)} gesamt · Port ${p.smtp}: ${num(sv.smtp)} · Port ${p.submission}: ${num(sv.submission)}` })),
+        h("ul", { class: "rej-reasons" }, items),
+        missing.length ? h("p", { class: "hint rej-none", text: `Nicht vorgekommen: ${missing.map((c) => reasonInfo(c).label).join(", ")}` }) : null);
+    }
+
+    function timelineCard(chartBox) {
+      const btn = h("button", { type: "button", class: "btn btn-sm", "aria-pressed": String(state.table), dataset: { fk: "table" },
+        onclick: () => { state.table = !state.table; sync(); render(); } }, icon(state.table ? "chart" : "table"), state.table ? "Diagramm" : "Tabelle");
+      return h("section", { class: "card", "aria-label": "Verlauf" },
+        h("div", { class: "card-head" },
+          h("div", null, h("h2", { text: "Verlauf" }),
+            h("span", { class: "muted", text: `${RANGES.find((r) => r[0] === data.range)?.[1] || data.range}, ${data.bucket === "hour" ? "je Stunde" : "je Tag"}` })), btn),
+        state.table ? h("div", { class: "rej-timetable" }, timeTable())
+          : h("div", { class: "card-body" }, state.reason ? h("div", { class: "legend rej-legend", role: "group", "aria-label": "Legende" },
+            chartSeries().map((sr) => h("span", null, h("i", { class: `key key-${sr.key}` }), sr.label))) : null, chartBox));
+    }
+
+    const timeTable = () => tableEl([data.bucket === "hour" ? "Stunde" : "Tag", { t: "Abgelehnt", cls: "r" }, "Gründe"],
+      data.timeline.slice().reverse().map((b) => h("tr", null,
+        h("td", { class: "nowrap", text: bucketTitle(b.t, data.bucket) }), h("td", { class: "r", text: num(b.total) }),
+        h("td", { class: "wrap", text: sorted(b.reasons).map(([c, n]) => `${reasonInfo(c).label} ${num(n)}`).join(", ") || "–" }))));
+
+    // Ein Farbton für alle Ablehnungen; mit Grundfilter hebt er diesen Grund hervor, der Rest wird grau
+    const chartSeries = () => (state.reason
+      ? [{ key: "rejected", label: reasonInfo(state.reason).label }, { key: "rest", label: "andere Gründe" }]
+      : [{ key: "rejected", label: "abgelehnt" }]);
+
+    function mountChart(box) {
+      const timeline = data.timeline.map((b) => {
+        const hit = state.reason ? (b.reasons || {})[state.reason] || 0 : b.total;
+        return { t: b.t, total: b.total, reasons: b.reasons, rejected: hit, rest: b.total - hit };
+      });
+      disposeChart = mountTimeline(box, { bucket: data.bucket, timeline }, {
+        series: chartSeries(), height: 150, label: "Säulendiagramm der Ablehnungen",
+        tooltip: (b) => {
+          const all = sorted(b.reasons), shown = all.length > 5 ? all.slice(0, 4) : all;
+          const rows = shown.map(([c, n]) => ({ key: state.reason && c !== state.reason ? "rest" : "rejected", label: reasonInfo(c).label, value: n }));
+          if (shown.length < all.length) {
+            rows.push({ key: state.reason ? "rest" : "rejected", label: "weitere Gründe", value: all.slice(4).reduce((a, r) => a + r[1], 0) });
+          }
+          return ttRows(bucketTitle(b.t, data.bucket, true), rows, b.total);
+        },
+      });
+    }
+
+    const ipButton = (ip, on, fk) => h("button", { type: "button", class: "link-btn mono", "aria-pressed": on == null ? null : String(on),
+      dataset: fk ? { fk } : null, title: on ? "Filter aufheben" : "Liste nach diesem Client filtern", text: clientName(ip),
+      onclick: () => setFilter({ client: on ? "" : ip }, !on) });
+    const copyBtn = (ip) => h("button", { type: "button", class: "btn btn-ghost btn-sm rej-copy", title: "IP kopieren",
+      "aria-label": `IP ${ip} kopieren`, onclick: () => copyIp(ip) }, icon("copy"));
+
+    function clientCard() {
+      const all = data.clients || [];
+      const shown = allClients ? all : all.slice(0, CLIENTS_SHORT);
+      return h("section", { class: "card", "aria-label": "Clients mit den meisten Ablehnungen" },
+        h("div", { class: "card-head" }, h("h2", { text: "Clients" }), h("span", { class: "muted", text: "nach Anzahl der Ablehnungen" })),
+        h("ul", { class: "rej-clients" }, shown.map((c) => {
+          const more = Object.keys(c.reasons || {}).length - 1;
+          const on = !!c.client && state.client === c.client;
+          return h("li", { class: on ? "on" : null },
+            h("span", { class: "rej-ip" }, c.client ? [ipButton(c.client, on, `client-${c.client}`), isIp(c.client) ? copyBtn(c.client) : null]
+              : h("span", { class: "faint", text: "Client unbekannt" })),
+            h("b", { class: "num", title: "Ablehnungen im Zeitraum", text: num(c.count) }),
+            h("span", { class: "hint" }, `${reasonInfo(c.reason).label}${more > 0 ? ` (+ ${more} weitere)` : ""}`,
+              (c.services || []).length ? ` · Port ${c.services.map(portOf).join(", ")}` : null),
+            h("span", { class: "hint", title: c.last_ts ? fmtFull(c.last_ts) : "Kein Einzeleintrag mehr gespeichert",
+              text: c.last_ts ? `zuletzt ${fmtWhen(c.last_ts)}` : "" }));
+        })),
+        all.length > CLIENTS_SHORT ? h("div", { class: "rej-more" }, h("button", { type: "button", class: "link-btn", dataset: { fk: "more" },
+          text: allClients ? "Weniger anzeigen" : `Alle ${all.length} anzeigen`, onclick: () => { allClients = !allClients; render(); } })) : null);
+    }
+
+    const domain = (d) => (d && d !== "(unbekannt)" ? d : null);
+
+    function renderList() {
+      const items = data.items || [];
+      const more = items.length >= Number(state.limit);
+      const client = state.client;
+      const blocked = isIp(client) && (((data.clients || []).find((c) => c.client === client)?.reasons || {}).not_whitelisted
+        || items.some((it) => it.reason === "not_whitelisted"));
+      const longRange = nowSec() - data.since > data.detail_retention_days * 86400;
+      setKids(context,
+        client ? h("div", { class: "notice notice-row rej-context" }, h("div", null, "Nur Client ", h("strong", { class: "mono", text: clientName(client) }), ". ",
+          blocked ? ["Darf er auf Port ", String(portOf("smtp")), " einliefern, die IP kopieren und unter ",
+            h("a", { href: "#/einstellungen?s=server", text: "Erlaubte Netze" }), " eintragen."] : null),
+        h("div", { class: "rej-context-act" },
+          isIp(client) ? h("button", { type: "button", class: "btn btn-sm", onclick: () => copyIp(client) }, icon("copy"), "IP kopieren") : null,
+          h("button", { type: "button", class: "btn btn-sm btn-ghost", text: "Alle Clients", onclick: () => setFilter({ client: "" }) }))) : null,
+        data.not_stored > 0 ? h("p", { class: "hint rej-stored" },
+          `Nicht jede Ablehnung ist einzeln aufgeführt: Gespeichert sind ${num(data.stored)} von ${num(data.total)}, höchstens 20 je Client-IP und Stunde${longRange ? ` und nur für ${num(data.detail_retention_days)} Tage` : ""}. Die Zahlen oben sind vollständig.`) : null);
+
+      if (!items.length) {
+        const filtered = state.reason || state.service || state.client || state.q;
+        setKids(list, filtered
+          ? empty("search", "Keine Treffer", "Für diesen Filter ist im gewählten Zeitraum keine einzelne Ablehnung gespeichert.",
+            h("button", { type: "button", class: "btn", text: "Filter zurücksetzen", onclick: resetFilter }))
+          : empty("clock", "Nur noch als Summe vorhanden", "Die Einzeleinträge aus diesem Zeitraum sind bereits gelöscht, gezählt sind sie oben."));
+        return;
+      }
+      const rows = items.map((it) => {
+        const info = reasonInfo(it.reason), from = domain(it.sender_domain), to = domain(it.rcpt_domain);
+        return h("tr", null,
+          h("td", { class: "nowrap num", title: fmtFull(it.ts), text: fmtWhen(it.ts, true) }),
+          h("td", null, h("span", { class: "rej-name" }, icon(info.icon), info.label)),
+          h("td", { class: "num", text: portOf(it.service) }),
+          h("td", { class: "wrap" }, it.client ? ipButton(it.client, null) : h("span", { class: "faint", text: "–" }),
+            it.sasl_user ? h("span", { class: "sub", text: `Login: ${it.sasl_user}` }) : null),
+          h("td", { class: from || to ? "wrap" : "wrap no-domain" }, from || to ? [from || h("span", { class: "faint", text: "unbekannt" }), " → ",
+            to || h("span", { class: "faint", text: "unbekannt" })] : h("span", { class: "faint", text: "–" })),
+          h("td", { class: "reply" }, it.detail ? expandable(it.detail, "err-text") : h("span", { class: "faint", text: "–" })));
+      });
+      const tbl = tableEl(["Zeit", "Grund", "Port", "Client", "Absender → Empfänger", "Antwort"], rows);
+      tbl.firstChild.classList.add("tbl-rej");
+      setKids(list, h("div", { class: "table-scroll" }, tbl), h("div", { class: "table-foot" },
+        h("span", { text: more
+          ? `Die neuesten ${num(items.length)} Einträge – für ältere Einträge Filter oder Suche verwenden.`
+          : `${num(items.length)} ${items.length === 1 ? "Eintrag" : "Einträge"}` }),
+        h("span", { text: `Einzelne Ablehnungen werden ${num(data.detail_retention_days)} Tage aufbewahrt, Summen ${num(data.retention_days)} Tage.` })));
     }
 
     load();
@@ -1548,23 +1913,136 @@
   // ====================================================================================
   const targetCount = (total, pct) => (total <= 0 ? 0 : Math.max(1, Math.ceil(total * Math.min(100, Math.max(1, pct)) / 100)));
 
+  const SETTINGS_TABS = [["server", "Server"], ["relays", "Relays"], ["pruefung", "Verteilung & Prüfungen"],
+    ["benutzer", "SMTP-Benutzer"], ["passwort", "Admin-Passwort"]];
+
   VIEWS.einstellungen = (main, params, ctx) => {
-    const jump = (id, text) => h("a", { class: "btn btn-sm btn-ghost", href: `#/einstellungen?s=${id}`, text,
-      onclick: (e) => { e.preventDefault(); const t = document.getElementById(`set-${id}`); if (t) t.scrollIntoView({ behavior: scrollBehavior(), block: "start" }); } });
-    const secRelays = h("section", { class: "card", id: "set-relays" }, loading());
-    const secSettings = h("section", { class: "card", id: "set-pruefung" }, loading());
-    const secUsers = h("section", { class: "card", id: "set-benutzer" }, loading());
-    const secPw = h("section", { class: "card", id: "set-passwort" });
-    main.append(pageHead("Einstellungen", "Änderungen werden sofort übernommen und im Protokoll vermerkt"),
-      h("nav", { class: "settings-nav", "aria-label": "Abschnitte" }, jump("relays", "Relays"), jump("pruefung", "Verteilung & Prüfungen"),
-        jump("benutzer", "SMTP-Benutzer"), jump("passwort", "Admin-Passwort")),
-      h("div", { class: "settings" }, secRelays, secSettings, secUsers, secPw));
+    // ---------- Tabs: alle Bereiche bleiben im DOM (Eingaben überleben den Wechsel), der aktive steht als ?s= in der Adresse ----------
+    const tabIds = SETTINGS_TABS.map((t) => t[0]);
+    const tabs = {}, panels = {}, dots = {};
+    for (const [id, text] of SETTINGS_TABS) {
+      dots[id] = h("span", { class: "tab-dot", title: "Ungespeicherte Änderungen", hidden: true },
+        h("span", { class: "sr-only", text: " (ungespeicherte Änderungen)" }));
+      tabs[id] = h("button", { type: "button", class: "tab", role: "tab", id: `tab-${id}`, "aria-controls": `set-${id}`,
+        onclick: () => { arrowRun = false; openTab(id); } }, text, dots[id]);
+      panels[id] = h("section", { class: "card", role: "tabpanel", id: `set-${id}`, "aria-labelledby": `tab-${id}`, hidden: true }, loading());
+    }
+    const tablist = h("div", { class: "tabs", role: "tablist", "aria-label": "Bereiche der Einstellungen" }, Object.values(tabs));
+    let current = null;
+    let arrowRun = false;   // mehrere Pfeiltasten hintereinander ergeben nur einen Eintrag im Browserverlauf
+
+    const tabFrom = (p) => (tabIds.includes(p.get("s")) ? p.get("s") : tabIds[0]);
+
+    function showTab(id) {
+      if (id === current) return;
+      const focusInside = current && panels[current].contains(document.activeElement);
+      current = id;
+      for (const t of tabIds) {
+        tabs[t].setAttribute("aria-selected", String(t === id));
+        tabs[t].setAttribute("tabindex", t === id ? "0" : "-1");
+        panels[t].hidden = t !== id;
+      }
+      document.title = `${SETTINGS_TABS[tabIds.indexOf(id)][1]} · Einstellungen · smtp-relay`;
+      // schmale Fenster: Leiste seitlich so schieben, dass der aktive Tab in der Mitte steht
+      tablist.scrollLeft = tabs[id].offsetLeft - (tablist.clientWidth - tabs[id].offsetWidth) / 2;
+      if (focusInside) tabs[id].focus({ preventScroll: true });
+      const covered = matchMedia("(max-width: 900px)").matches ? $(".sidebar").offsetHeight : 0;
+      if (tablist.getBoundingClientRect().top < covered) window.scrollTo(0, 0);
+    }
+
+    function openTab(id, replace) {
+      if (id === current) return;
+      history[replace ? "replaceState" : "pushState"](null, "", `#/einstellungen?s=${id}`);
+      showTab(id);
+    }
+
+    tablist.addEventListener("keydown", (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const n = tabIds.length, i = tabIds.indexOf(current);
+      const to = { ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      if (to === i) return;
+      openTab(tabIds[to], arrowRun);
+      arrowRun = true;
+      tabs[current].focus({ preventScroll: true });
+    });
+    tablist.addEventListener("focusout", (e) => { if (!tablist.contains(e.relatedTarget)) arrowRun = false; });
+    ctx.onParams = (p) => { arrowRun = false; showTab(tabFrom(p)); };   // Zurück/Vor, Links
+
+    // ---------- Formulare: Änderungsmarke am Tab, Fehleranzeige, Speichern ----------
+    const markDirty = (id, on) => { dots[id].hidden = !on; };
+
+    /** hält die Marke am Tab aktuell; Rückgabe: nach Änderungen per Programm selbst aufrufen */
+    function watchDirty(id, form, isDirty) {
+      const update = () => markDirty(id, isDirty());
+      form.addEventListener("input", update);
+      form.addEventListener("change", update);
+      update();
+      return update;
+    }
+
+    /** Fehler direkt am Feld, sonst (kein Feld bekannt) über dem Speichern-Knopf; der betroffene Tab kommt nach vorn */
+    function formError(id, form, general) {
+      let note = null, field = null;
+      const clear = () => {
+        general.hidden = true;
+        if (note) { note.remove(); field.removeAttribute("aria-invalid"); field.removeAttribute("aria-describedby"); }
+        note = field = null;
+      };
+      form.addEventListener("input", clear);
+      const show = (text, el) => {
+        clear();
+        if (!ctx.alive) { toast("err", "Speichern fehlgeschlagen", text); return; }   // Ansicht inzwischen verlassen
+        openTab(id);
+        if (!el || el.disabled) {
+          general.textContent = text;
+          general.hidden = false;
+          general.scrollIntoView({ block: "nearest" });
+          return;
+        }
+        field = el;
+        note = h("span", { class: "form-error", id: `err-${id}`, role: "alert", text });
+        (el.closest(".suffix-input, .input-group") || el).after(note);
+        el.setAttribute("aria-invalid", "true");
+        el.setAttribute("aria-describedby", note.id);
+        el.focus();
+      };
+      return { clear, show };
+    }
+
+    /** Speichern mit gesperrtem Formular (sonst ginge eine Eingabe beim Neuzeichnen verloren). -> Fehler oder null */
+    async function saving(form, btn, fn) {
+      const label = btn.textContent;
+      form.inert = true;
+      btn.disabled = true;
+      btn.replaceChildren(h("span", { class: "spinner" }), label);
+      try { await fn(); return null; } catch (e) { return e; } finally {
+        form.inert = false;
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    }
+
+    /** nach dem Neuzeichnen: Tastaturfokus wieder auf den Speichern-Knopf */
+    function refocusSave(id) {
+      const btn = panels[id].querySelector("button[type=submit]");
+      if (ctx.alive && current === id && btn && document.activeElement === document.body) btn.focus({ preventScroll: true });
+    }
+
+    const loadError = (e, retry) => h("div", { class: "card-body" }, errorBox(e, retry));
+
+    const secServer = panels.server, secRelays = panels.relays, secSettings = panels.pruefung,
+      secUsers = panels.benutzer, secPw = panels.passwort;
+    main.append(pageHead("Einstellungen", "Gespeicherte Änderungen wirken sofort und werden im Protokoll vermerkt"),
+      tablist, h("div", { class: "settings" }, Object.values(panels)));
+    showTab(tabFrom(params));
 
     let settings = null;
     let relays = [];
     let refreshCalc = null;   // aktualisiert nur den Hinweis „Bei n Relays …“, ohne das Formular neu zu zeichnen
 
-    // ---------- (a) Relays ----------
+    // ---------- (b) Relays ----------
     async function loadRelays() {
       try {
         const ov = await api("GET", "/api/overview");
@@ -1574,7 +2052,7 @@
         renderRelays();
         if (refreshCalc) refreshCalc();   // ungespeicherte Eingaben im Einstellungsformular bleiben erhalten
       } catch (e) {
-        if (ctx.alive && e.status !== 401) setKids(secRelays, errorBox(e, loadRelays));
+        if (ctx.alive && e.status !== 401) setKids(secRelays, loadError(e, () => { setKids(secRelays, loading()); loadRelays(); }));
       }
     }
 
@@ -1625,8 +2103,7 @@
     function renderRelays() {
       const add = h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: () => relayDialog(null) }, icon("plus"), "Relay hinzufügen");
       const head = h("div", { class: "card-head" },
-        h("div", null, h("h2", { text: "Relays verwalten" }),
-          h("p", { class: "muted", text: "Die SMTP-Relays, auf die ausgehende Mails verteilt werden." })), add);
+        h("p", { class: "muted", text: "Die SMTP-Relays, auf die ausgehende Mails verteilt werden." }), add);
       if (!relays.length) {
         setKids(secRelays, head, empty("mail", "Noch keine Relays", "Lege das erste Relay an. Ohne Relay kann keine Mail zugestellt werden."));
         return;
@@ -1644,17 +2121,142 @@
       setKids(secRelays, head, tableEl(["Hostname", { t: "Port", cls: "r" }, "Versand-IP", { t: "Max. Größe", cls: "r" }, "Zustand", { t: "", cls: "r" }], rows));
     }
 
-    // ---------- (b) Verteilung & Prüfungen ----------
-    async function loadSettings() {
+    // ---------- Laden (Server + Verteilung & Prüfungen) ----------
+    /** parts: welche Formulare neu gezeichnet werden – ungespeicherte Eingaben im anderen bleiben erhalten */
+    async function loadSettings(parts = ["server", "rest"], serverWarning) {
       try {
         const st = await api("GET", "/api/settings");
         if (!ctx.alive) return;
         settings = st;
-        renderSettings();
+        if (parts.includes("server")) renderServer(serverWarning);
+        if (parts.includes("rest")) renderSettings();
       } catch (e) {
-        if (ctx.alive && e.status !== 401) setKids(secSettings, errorBox(e, loadSettings));
+        if (!ctx.alive || e.status === 401) return;
+        const secs = [parts.includes("server") && secServer, parts.includes("rest") && secSettings].filter(Boolean);
+        const retry = () => { secs.forEach((el) => setKids(el, loading())); loadSettings(parts, serverWarning); };
+        secs.forEach((el) => setKids(el, loadError(e, retry)));
       }
     }
+
+    // ---------- (a) Server ----------
+    const MIB = 1048576;
+    const splitList = (v) => String(v || "").split(/[\s,]+/).filter(Boolean);
+    const fmtMiB = (b) => (Number(b) ? String(Math.round((Number(b) / MIB) * 100) / 100) : "");
+
+    function renderServer(warning) {
+      const st = settings;
+      const smtpPort = st.smtp_port ?? 25, subPort = st.submission_port ?? 587;
+      const group = (title, ...kids) => h("div", { class: "fieldset", role: "group", "aria-label": title },
+        h("h2", { class: "legend-title", text: title }), ...kids);
+      const field = (label, input, hint, cls) => h("label", { class: `field${cls ? " " + cls : ""}` },
+        h("span", { text: label }), input, hint ? h("span", { class: "hint" }, hint) : null);
+
+      const host = h("input", { name: "mail_hostname", value: st.mail_hostname || "", required: true, maxlength: "253",
+        autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "smtp-lb.example.com" });
+      const nets = h("textarea", { name: "mynetworks", rows: "4", spellcheck: "false", autocapitalize: "off",
+        placeholder: "z. B.\n10.0.0.0/8\n192.168.10.25" });
+      nets.value = (st.mynetworks || []).join("\n");
+      const sizeShown = fmtMiB(st.message_size_limit);
+      const size = h("input", { type: "number", name: "message_size_limit", min: "1", max: "1024", step: "any", value: sizeShown, required: true });
+      const PROTO = [["all", "IPv4 und IPv6"], ["ipv4", "nur IPv4"], ["ipv6", "nur IPv6"]];
+      const protoNow = PROTO.some((p) => p[0] === st.inet_protocols) ? st.inet_protocols : "all";
+      const proto = h("select", { name: "inet_protocols" },
+        PROTO.map(([v, t]) => h("option", { value: v, text: t, selected: v === protoNow })));
+      const proxies = h("textarea", { name: "trusted_proxies", rows: "3", spellcheck: "false", autocapitalize: "off",
+        placeholder: "z. B.\n127.0.0.1\n172.18.0.0/16" });
+      proxies.value = (st.trusted_proxies || []).join("\n");
+      const admin = h("input", { name: "admin_user", value: st.admin_user || "", required: true, maxlength: "64",
+        autocomplete: "off", spellcheck: "false", autocapitalize: "off" });
+
+      const eff = Number(st.message_size_limit_effective) || 0;
+      const sizeHint = [`Größere Mails werden schon bei der Einlieferung abgelehnt (1 bis 1024 MiB). Kündigt ein Relay ein kleineres Limit an, gilt das kleinere`,
+        eff && eff < Number(st.message_size_limit) ? ` – derzeit wirksam: ${NF1.format(eff / MIB)} MiB.` : "."];
+      const bind = String(st.http_bind || "0.0.0.0");
+      const dash = `${bind.includes(":") ? `[${bind}]` : bind}:${st.http_port ?? 8443}`;
+
+      const saveBtn = h("button", { type: "submit", class: "btn btn-primary", text: "Server-Einstellungen speichern" });
+      const msg = h("p", { class: "form-error", role: "alert", hidden: true });
+      const warn = h("div", { class: "notice notice-warn notice-row", role: "status", hidden: !warning }, icon("warn"),
+        h("div", { text: warning || "" }));
+
+      const form = h("form", { class: "card-body", novalidate: true },
+        group("Mailannahme und Versand", h("div", { class: "form-grid" },
+          field("Hostname (FQDN)", host, "Mit diesem Namen meldet sich Postfix (SMTP-Banner, HELO bei den Relays). Das TLS-Zertifikat für Port " +
+            `${subPort} wird bei einer Änderung nicht neu erzeugt – für den neuen Namen auf dem Server data/tls/cert.pem und key.pem ersetzen, danach ./setup.sh restart.`, "span-all"),
+          field("Erlaubte Netze (Port " + smtpPort + " ohne Anmeldung)", nets,
+            `Eine IP-Adresse oder ein Netz (CIDR) pro Zeile. Von hier darf auf Port ${smtpPort} ohne Anmeldung eingeliefert werden; 127.0.0.1 und ::1 sind immer erlaubt. ` +
+            `Alle anderen müssen Port ${subPort} mit einem SMTP-Benutzer verwenden. Höchstens /8 (IPv4) bzw. /32 (IPv6).`, "span-all"),
+          h("label", { class: "field" }, h("span", { text: "Maximale Mailgröße" }),
+            h("span", { class: "suffix-input" }, size, h("span", { text: "MiB" })), h("span", { class: "hint" }, sizeHint)),
+          field("IP-Protokolle", proto, "Über welche IP-Versionen Postfix annimmt und zustellt. Eine Änderung startet Postfix kurz neu; Mails in der Warteschlange bleiben erhalten."))),
+        group("Dashboard", h("div", { class: "form-grid" },
+          field("Vertraute Proxys", proxies,
+            "IP-Adressen oder Netze des Reverse-Proxys vor diesem Dashboard – nur von dort wird die mitgeschickte Client-IP (X-Forwarded-For) übernommen. " +
+            "Stimmt der Eintrag nicht, erscheinen alle Nutzer mit der IP des Proxys, und fünf falsche Passwörter von irgendwem sperren die Anmeldung für alle für 10 Minuten.", "span-all"),
+          field("Admin-Benutzername", admin, "Anmeldename für dieses Dashboard (A–Z a–z 0–9 . _ @ -). Die aktuelle Sitzung bleibt bestehen. Vergessen: ./setup.sh status auf dem Server zeigt ihn an."))),
+        group("Ports (nur lesen)",
+          h("dl", { class: "kv" },
+            h("dt", { text: "Ports" }), h("dd", null, h("span", { class: "mono", text: `SMTP ${smtpPort} · Submission ${subPort} · Dashboard ${dash}` })),
+            h("dt", { text: "Ändern" }), h("dd", null, "in ", h("code", { text: ".env" }), " auf dem Server, danach ", h("code", { text: "./setup.sh restart" }),
+              " – oder geführt mit ", h("code", { text: "./setup.sh reconfigure" })))),
+        warn, msg, h("div", { class: "form-actions" }, saveBtn));
+
+      const err = formError("server", form, msg);
+      // Texte aus settings.py beginnen mit dem Namen des Felds
+      const apiFields = [["Hostname", host], ["Erlaubte Netze", nets], ["Maximale Mailgröße", size],
+        ["IP-Protokolle", proto], ["Vertraute Proxys", proxies], ["Admin-Benutzername", admin]];
+
+      /** nur die gegenüber dem Server geänderten Werte (noch ungeprüft), Größe in Bytes */
+      function changes() {
+        const body = {};
+        const hv = host.value.trim().toLowerCase(), nv = splitList(nets.value), pv = splitList(proxies.value), av = admin.value.trim();
+        if (hv !== st.mail_hostname) body.mail_hostname = hv;
+        if (nv.join(" ") !== (st.mynetworks || []).join(" ")) body.mynetworks = nv;
+        if (size.value.trim() !== sizeShown) body.message_size_limit = Math.round(Number(size.value) * MIB);
+        if (proto.value !== protoNow) body.inet_protocols = proto.value;
+        if (pv.join(" ") !== (st.trusted_proxies || []).join(" ")) body.trusted_proxies = pv;
+        if (av !== st.admin_user) body.admin_user = av;
+        return body;
+      }
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        err.clear();
+        const body = changes();
+        if (body.mail_hostname === "") return err.show("Bitte einen Hostnamen angeben.", host);
+        if ("message_size_limit" in body && !(body.message_size_limit >= MIB && body.message_size_limit <= 1024 * MIB)) {
+          return err.show("Maximale Mailgröße: erlaubt ist 1 bis 1024 MiB.", size);
+        }
+        if ("admin_user" in body && !/^[A-Za-z0-9._@-]{1,64}$/.test(body.admin_user)) {
+          return err.show("Admin-Benutzername ungültig (1 bis 64 Zeichen: A–Z a–z 0–9 . _ @ -).", admin);
+        }
+        if (!Object.keys(body).length) { toast("info", "Keine Änderungen", "Es wurde nichts geändert."); return; }
+        const ex = await saving(form, saveBtn, async () => {
+          const r = await api("PUT", "/api/settings", body);
+          toast(r.warning ? "info" : "ok", "Server-Einstellungen gespeichert",
+            r.warning ? "Bitte den Hinweis im Formular beachten." : body.inet_protocols ? "Postfix wurde dafür neu gestartet." : "");
+          if (body.admin_user) {
+            app.me.user = body.admin_user;
+            $("#side-user").textContent = body.admin_user;
+            showPwUser();
+          }
+          if (body.mail_hostname) {
+            app.me.hostname = body.mail_hostname;
+            $("#side-host").textContent = body.mail_hostname;
+            $("#side-host").title = body.mail_hostname;
+          }
+          if (ctx.alive) await loadSettings(["server"], r.warning || null);
+        });
+        if (!ex) refocusSave("server");
+        else if (ex.status !== 401) err.show(ex.message, (apiFields.find(([p]) => ex.message.startsWith(p)) || [])[1]);
+      });
+
+      setKids(secServer, h("div", { class: "card-head" },
+        h("p", { class: "muted", text: "Wie sich der Loadbalancer meldet und wer ohne Anmeldung einliefern darf. Ein Neustart des Containers ist nicht nötig." })), form);
+      watchDirty("server", form, () => Object.keys(changes()).length > 0);
+    }
+
+    // ---------- (c) Verteilung & Prüfungen ----------
 
     function renderSettings() {
       const st = settings;
@@ -1710,11 +2312,10 @@
       const saveBtn = h("button", { type: "submit", class: "btn btn-primary", text: "Einstellungen speichern" });
       const msg = h("p", { class: "form-error", role: "alert", hidden: true });
 
-      const nets = Array.isArray(st.mynetworks) ? st.mynetworks : String(st.mynetworks || "").split(/[\s,]+/).filter(Boolean);
       const form = h("form", { class: "card-body", novalidate: true },
-        h("div", { class: "fieldset", role: "group", "aria-label": "Verteilung" }, h("h3", { class: "legend-title", text: "Verteilung" }),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Verteilung" }, h("h2", { class: "legend-title", text: "Verteilung" }),
           h("div", { class: "form-grid" }, ap.el, hi.el)),
-        h("div", { class: "fieldset", role: "group", "aria-label": "Blacklist-Prüfung (DNSBL)" }, h("h3", { class: "legend-title", text: "Blacklist-Prüfung (DNSBL)" }),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Blacklist-Prüfung (DNSBL)" }, h("h2", { class: "legend-title", text: "Blacklist-Prüfung (DNSBL)" }),
           h("div", { class: "form-grid" },
             h("div", { class: "span-all" }, en.el), h("div", { class: "span-all" }, ab.el), th.el, iv.el,
             h("label", { class: "field span-all" }, h("span", { text: "Blacklist-Zonen" }), zones,
@@ -1724,73 +2325,69 @@
               key,
               h("span", { class: "hint", text: "Nur nötig, wenn Spamhaus die direkten Anfragen dieses Servers nicht beantwortet (Spamhaus antwortet z. B. nicht über große öffentliche DNS-Resolver oder bei hohem Volumen). Gilt nur für eingetragene Spamhaus-Zonen. Den kostenlosen Key gibt es nach Registrierung beim Spamhaus Data Query Service. Ein gespeicherter Key wird nicht wieder angezeigt." }),
               st.spamhaus_dqs_key_set ? h("label", { class: "check" }, keyRemove, h("span", null, h("strong", { text: "Hinterlegten Key entfernen" }))) : null))),
-        h("div", { class: "fieldset", role: "radiogroup", "aria-label": "Verschlüsselung zu den Relays" }, h("h3", { class: "legend-title", text: "Verschlüsselung zu den Relays (TLS)" }),
+        h("div", { class: "fieldset", role: "radiogroup", "aria-label": "Verschlüsselung zu den Relays" }, h("h2", { class: "legend-title", text: "Verschlüsselung zu den Relays (TLS)" }),
           h("div", { class: "form-grid" },
             TLS.map(([v, label, hint], i) => h("label", { class: "check span-all" }, tlsInputs[i],
               h("span", null, h("strong", { text: label }), h("span", { class: "hint", text: hint })))),
             tlsWarn)),
-        h("div", { class: "fieldset", role: "group", "aria-label": "Aufbewahrung" }, h("h3", { class: "legend-title", text: "Aufbewahrung" }),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Aufbewahrung" }, h("h2", { class: "legend-title", text: "Aufbewahrung" }),
           h("div", { class: "form-grid" }, rd.el, dd.el)),
-        h("div", { class: "fieldset", role: "group", "aria-label": "Server (nur lesen)" }, h("h3", { class: "legend-title", text: "Server (nur lesen)" }),
-          h("dl", { class: "kv" },
-            h("dt", { text: "Erlaubte Netze (Port 25)" }), h("dd", null, h("div", { class: "chips" }, nets.map((n) => h("span", { class: "chip chip-neutral", text: n })))),
-            h("dt", { text: "SMTP-Port" }), h("dd", { class: "mono", text: String(st.smtp_port ?? "–") }),
-            h("dt", { text: "Submission-Port (mit Login)" }), h("dd", { class: "mono", text: String(st.submission_port ?? "–") }),
-            st.message_size_limit != null ? [h("dt", { text: "Maximale Mailgröße" }), h("dd", { text:
-              (st.message_size_limit ? fmtBytes(st.message_size_limit) : "unbegrenzt")
-              + (st.message_size_limit_effective && st.message_size_limit_effective !== st.message_size_limit
-                ? ` – wirksam ${fmtBytes(st.message_size_limit_effective)} (kleinstes SIZE-Limit der Relays)` : "") })] : null),
-          h("p", { class: "hint muted", text: "Diese Werte werden in der Datei .env auf dem Server geändert; danach den Container neu starten." })),
         msg,
         h("div", { class: "form-actions" }, saveBtn));
       key.id = "dqs-key";
 
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        msg.hidden = true;
+      const err = formError("pruefung", form, msg);
+      const badNum = ({ inp }) => {
+        const v = Number(inp.value);
+        return inp.value === "" || !Number.isInteger(v) || v < Number(inp.min) || v > Number(inp.max);
+      };
+
+      /** nur geänderte Werte (Zahlen noch ungeprüft); Unsinn in ausgegrauten Feldern zählt nicht */
+      function changes() {
         const body = {};
         for (const f of [ap, hi, th, iv, rd, dd]) {
-          const k = f.inp.name, v = Number(f.inp.value);
-          if (f.inp.value === "" || !Number.isInteger(v) || v < Number(f.inp.min) || v > Number(f.inp.max)) {
-            msg.textContent = `${f.el.querySelector("span").textContent}: erlaubt ist ${f.inp.min} bis ${f.inp.max}.`;
-            msg.hidden = false;
-            f.inp.focus();
-            return;
-          }
-          if (v !== st[k]) body[k] = v;
+          if (f.inp.value !== String(st[f.inp.name] ?? "") && !(f.inp.disabled && badNum(f))) body[f.inp.name] = Number(f.inp.value);
         }
         for (const f of [en, ab]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
         if (tlsValue() !== tlsNow) body.relay_tls = tlsValue();
-        const z = zones.value.split(/[\s,]+/).filter(Boolean).join(" ").toLowerCase();
-        if (z !== String(st.dnsbl_zones || "")) body.dnsbl_zones = z;
+        const z = splitList(zones.value).join(" ").toLowerCase();
+        if (z !== splitList(st.dnsbl_zones).join(" ")) body.dnsbl_zones = z;
         if (keyRemove.checked) body.spamhaus_dqs_key = "";
         else if (key.value.trim()) body.spamhaus_dqs_key = key.value.trim();
+        return body;
+      }
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        err.clear();
+        const body = changes();
+        const bad = [ap, hi, th, iv, rd, dd].find((f) => f.inp.name in body && badNum(f));
+        if (bad) return err.show(`${bad.el.querySelector("span").textContent}: erlaubt ist ${bad.inp.min} bis ${bad.inp.max}.`, bad.inp);
         if (!Object.keys(body).length) { toast("info", "Keine Änderungen", "Es wurde nichts geändert."); return; }
-        saveBtn.disabled = true;
-        try {
+        const ex = await saving(form, saveBtn, async () => {
           await api("PUT", "/api/settings", body);
           toast("ok", "Einstellungen gespeichert");
-          await Promise.all([loadSettings(), loadRelays()]);
-        } catch (ex) {
-          if (ex.status === 401) return;
-          msg.textContent = ex.message;
-          msg.hidden = false;
-        } finally { saveBtn.disabled = false; }
+          if (ctx.alive) await Promise.all([loadSettings(["rest"]), loadRelays()]);
+        });
+        if (!ex) refocusSave("pruefung");
+        else if (ex.status !== 401) {
+          err.show(ex.message, ex.message.startsWith("Ungültige Blacklist-Zone") ? zones : ex.message.startsWith("Spamhaus-DQS-Key") ? key : null);
+        }
       });
 
       setKids(secSettings, h("div", { class: "card-head" },
-        h("div", null, h("h2", { text: "Verteilung & Prüfungen" }),
-          h("p", { class: "muted", text: "Wie viele Relays gleichzeitig benutzt werden und wie sie überwacht werden." }))), form);
+        h("p", { class: "muted", text: "Wie viele Relays gleichzeitig benutzt werden und wie sie überwacht werden." })), form);
+      watchDirty("pruefung", form, () => Object.keys(changes()).length > 0);
     }
 
-    // ---------- (c) SMTP-Benutzer ----------
+    // ---------- (d) SMTP-Benutzer ----------
     async function loadUsers(revealed) {
       try {
         const d = await api("GET", "/api/smtp-users");
         if (!ctx.alive) return;
         renderUsers(d.items || [], revealed);
       } catch (e) {
-        if (ctx.alive && e.status !== 401) setKids(secUsers, errorBox(e, () => loadUsers()));
+        if (ctx.alive && e.status !== 401) setKids(usersBox, revealBox(revealed), loadError(e, () => { setKids(usersBox, loading()); loadUsers(revealed); }));
       }
     }
 
@@ -1812,15 +2409,20 @@
       catch (e) { toast("info", "Kopieren nicht möglich", "Bitte den Text markieren und manuell kopieren."); }
     }
 
-    function renderUsers(users, revealed) {
-      const port = settings ? settings.submission_port : 587;
+    // Liste und Formular getrennt: ein Neuladen der Liste lässt angefangene Eingaben stehen
+    const usersBox = h("div", null, loading());
+    const userForm = buildUserForm();
+    setKids(secUsers, usersBox, h("div", { class: "card-head card-head-mid" }, h("h2", { text: "Benutzer anlegen oder Passwort ändern" })), userForm.form);
+
+    function buildUserForm() {
       const uname = h("input", { name: "username", autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "z. B. scanner oder erp@firma.de", maxlength: "64" });
       const pw = h("input", { name: "password", type: "password", autocomplete: "new-password", minlength: "12", placeholder: "mindestens 12 Zeichen" });
       const showBtn = h("button", { type: "button", class: "btn", title: "Passwort anzeigen", "aria-label": "Passwort anzeigen" }, icon("eye"));
       showBtn.addEventListener("click", () => { pw.type = pw.type === "password" ? "text" : "password"; });
       const genBtn = h("button", { type: "button", class: "btn" }, icon("wand"), "Erzeugen");
-      genBtn.addEventListener("click", () => { pw.value = genPassword(); pw.type = "text"; pw.focus(); pw.select(); });
-      const err = h("p", { class: "form-error", role: "alert", hidden: true });
+      const generate = () => { err.clear(); pw.value = genPassword(); pw.type = "text"; pw.focus(); pw.select(); dirty(); };
+      genBtn.addEventListener("click", generate);
+      const msg = h("p", { class: "form-error", role: "alert", hidden: true });
       const submit = h("button", { type: "submit", class: "btn btn-primary", text: "Benutzer speichern" });
       const form = h("form", { class: "card-body", novalidate: true },
         h("div", { class: "form-grid user-grid" },
@@ -1829,39 +2431,58 @@
           h("div", { class: "field" }, h("label", { class: "field-label", for: "smtp-pw", text: "Passwort" }),
             h("div", { class: "input-group" }, pw, showBtn, genBtn),
             h("span", { class: "hint", text: "Bei vorhandenem Benutzernamen wird das Passwort ersetzt." }))),
-        err, h("div", { class: "form-actions" }, submit));
+        msg, h("div", { class: "form-actions" }, submit));
       pw.id = "smtp-pw";
+      const err = formError("benutzer", form, msg);
+      const dirty = watchDirty("benutzer", form, () => !!(uname.value.trim() || pw.value));
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        err.hidden = true;
+        err.clear();
         const name = uname.value.trim().toLowerCase();
         const pass = pw.value;
-        if (!/^[a-z0-9][a-z0-9._@+-]{0,63}$/.test(name)) { err.textContent = "Benutzername ungültig (erlaubt: a–z 0–9 . _ @ + -, beginnt mit Buchstabe oder Ziffer)."; err.hidden = false; uname.focus(); return; }
-        if (pass.length < 12) { err.textContent = "Das Passwort muss mindestens 12 Zeichen haben."; err.hidden = false; pw.focus(); return; }
-        submit.disabled = true;
-        try {
+        if (!/^[a-z0-9][a-z0-9._@+-]{0,63}$/.test(name)) return err.show("Benutzername ungültig (erlaubt: a–z 0–9 . _ @ + -, beginnt mit Buchstabe oder Ziffer).", uname);
+        if (pass.length < 12) return err.show("Das Passwort muss mindestens 12 Zeichen haben.", pw);
+        const ex = await saving(form, submit, async () => {
           await api("POST", "/api/smtp-users", { username: name, password: pass });
           toast("ok", "SMTP-Benutzer gespeichert", name);
-          loadUsers({ name, pass });
-        } catch (ex) {
-          if (ex.status === 401) return;
-          err.textContent = ex.message; err.hidden = false;
-        } finally { submit.disabled = false; }
+          uname.value = pw.value = "";
+          pw.type = "password";
+          dirty();
+          if (ctx.alive) await loadUsers({ name, pass });
+        });
+        if (!ex) {
+          const box = usersBox.querySelector(".secret-box");   // das Passwort steht über der Liste und wird nur jetzt gezeigt
+          if (box && current === "benutzer") box.scrollIntoView({ block: "center", behavior: scrollBehavior() });
+          refocusSave("benutzer");
+        } else if (ex.status !== 401) {
+          err.show(ex.message, ex.message.startsWith("Benutzername") ? uname : ex.message.startsWith("Passwort") ? pw : null);
+        }
       });
+      const newPassword = (name) => {
+        uname.value = name;
+        generate();
+        form.scrollIntoView({ block: "center", behavior: scrollBehavior() });
+      };
+      return { form, newPassword };
+    }
 
-      const reveal = revealed ? h("div", { class: "card-body" },
+    function revealBox(revealed) {
+      return revealed ? h("div", { class: "card-body" },
         h("div", { class: "secret-box", role: "status" },
           icon("key"), h("span", null, "Passwort für ", h("strong", { text: revealed.name }), ":"),
           h("code", { text: revealed.pass }),
           h("button", { type: "button", class: "btn btn-sm", onclick: () => copyText(revealed.pass) }, icon("copy"), "Kopieren")),
         h("p", { class: "hint muted", text: "Das Passwort wird nur jetzt angezeigt und ist auf dem Server nur als Hash gespeichert. Jetzt notieren oder in den Client eintragen." })) : null;
+    }
 
+    function renderUsers(users, revealed) {
+      const port = settings ? settings.submission_port : 587;
       const list = users.length
         ? tableEl(["Benutzername", "Angelegt", { t: "", cls: "r" }], users.map((u) => h("tr", null,
           h("td", { class: "host", text: u.username }),
           h("td", { class: "nowrap", title: fmtFull(u.created), text: fmtDate(u.created, true) }),
           h("td", { class: "r nowrap" },
-            h("button", { type: "button", class: "btn btn-sm btn-ghost", onclick: () => { uname.value = u.username; pw.value = genPassword(); pw.type = "text"; pw.focus(); form.scrollIntoView({ block: "center", behavior: scrollBehavior() }); } },
+            h("button", { type: "button", class: "btn btn-sm btn-ghost", onclick: () => userForm.newPassword(u.username) },
               icon("key"), "Neues Passwort"),
             h("button", { type: "button", class: "btn btn-sm btn-ghost", onclick: async () => {
               const ok = await confirmDialog({ title: "SMTP-Benutzer löschen?", danger: true, confirmLabel: "Löschen",
@@ -1872,53 +2493,55 @@
             } }, icon("trash"), "Löschen")))))
         : empty("key", "Noch keine SMTP-Benutzer", `Für Geräte und Programme außerhalb der erlaubten Netze: Anmeldung auf Port ${port} mit STARTTLS.`);
 
-      setKids(secUsers, 
-        h("div", { class: "card-head" }, h("div", null, h("h2", { text: `SMTP-Benutzer für Port ${port}` }),
-          h("p", { class: "muted", text: `Clients liefern auf Port ${port} mit STARTTLS und Benutzername/Passwort ein (z. B. Außendienst, Scanner, Cloud-Dienste).` }))),
-        reveal, list, h("div", { class: "card-head" }, h("h3", { text: "Benutzer anlegen oder Passwort ändern" })), form);
+      setKids(usersBox,
+        h("div", { class: "card-head" },
+          h("p", { class: "muted", text: `Clients liefern auf Port ${port} mit STARTTLS und Benutzername/Passwort ein (z. B. Außendienst, Scanner, Cloud-Dienste).` })),
+        revealBox(revealed), list);
     }
 
-    // ---------- (d) Admin-Passwort ----------
+    // ---------- (e) Admin-Passwort ----------
+    // Anmeldename in Text und (für Passwortmanager) im versteckten Feld; ändert sich im Tab „Server“
+    const pwUser = h("input", { type: "text", name: "username", autocomplete: "username", hidden: true, readonly: true });
+    const pwUserText = h("strong");
+    function showPwUser() { pwUser.value = app.me.user || ""; pwUserText.textContent = app.me.user || "admin"; }
+
     function renderPw() {
+      showPwUser();
       const cur = h("input", { type: "password", autocomplete: "current-password", name: "current" });
       const nw = h("input", { type: "password", autocomplete: "new-password", name: "new", minlength: "10" });
       const nw2 = h("input", { type: "password", autocomplete: "new-password", name: "new2", minlength: "10" });
-      const err = h("p", { class: "form-error", role: "alert", hidden: true });
+      const msg = h("p", { class: "form-error", role: "alert", hidden: true });
       const submit = h("button", { type: "submit", class: "btn btn-primary", text: "Passwort ändern" });
       const form = h("form", { class: "card-body", novalidate: true },
-        h("input", { type: "text", name: "username", autocomplete: "username", value: app.me.user || "", hidden: true, readonly: true }),
-        h("div", { class: "form-grid" },
+        pwUser,
+        h("div", { class: "form-grid form-narrow" },
           h("label", { class: "field" }, h("span", { text: "Aktuelles Passwort" }), cur),
           h("label", { class: "field" }, h("span", { text: "Neues Passwort" }), nw, h("span", { class: "hint", text: "Mindestens 10 Zeichen." })),
           h("label", { class: "field" }, h("span", { text: "Neues Passwort wiederholen" }), nw2)),
-        h("p", { class: "hint muted", text: "Nach der Änderung werden alle Sitzungen beendet – auch diese. Danach mit dem neuen Passwort anmelden." }),
-        err, h("div", { class: "form-actions" }, submit));
+        msg, h("div", { class: "form-actions" }, submit));
+      const err = formError("passwort", form, msg);
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
-        err.hidden = true;
-        const fail = (t, el) => { err.textContent = t; err.hidden = false; if (el) el.focus(); };
-        if (!cur.value) return fail("Bitte das aktuelle Passwort eingeben.", cur);
-        if (nw.value.length < 10) return fail("Das neue Passwort muss mindestens 10 Zeichen haben.", nw);
-        if (nw.value !== nw2.value) return fail("Die beiden neuen Passwörter stimmen nicht überein.", nw2);
-        submit.disabled = true;
-        try {
-          await api("POST", "/api/password", { current: cur.value, new: nw.value });
+        err.clear();
+        if (!cur.value) return err.show("Bitte das aktuelle Passwort eingeben.", cur);
+        if (nw.value.length < 10) return err.show("Das neue Passwort muss mindestens 10 Zeichen haben.", nw);
+        if (nw.value !== nw2.value) return err.show("Die beiden neuen Passwörter stimmen nicht überein.", nw2);
+        const ex = await saving(form, submit, () => api("POST", "/api/password", { current: cur.value, new: nw.value }));
+        if (!ex) {
           app.me.authenticated = false;
           showLogin();
           toast("ok", "Admin-Passwort geändert", "Bitte mit dem neuen Passwort anmelden.");
-        } catch (ex) {
-          if (ex.status !== 401) fail(ex.message);
-        } finally { submit.disabled = false; }
+        } else if (ex.status !== 401) err.show(ex.message, ex.message.startsWith("Aktuelles Passwort") ? cur : null);
       });
-      setKids(secPw, h("div", { class: "card-head" }, h("div", null, h("h2", { text: "Admin-Passwort ändern" }),
-        h("p", { class: "muted" }, "Zugang zu diesem Dashboard für ", h("strong", { text: app.me.user || "admin" }), "."))), form);
+      setKids(secPw, h("div", { class: "card-head" },
+        h("p", { class: "muted" }, "Zugang zu diesem Dashboard für ", pwUserText,
+          ". Nach der Änderung werden alle Sitzungen beendet – auch diese. Danach mit dem neuen Passwort anmelden.")), form);
+      watchDirty("passwort", form, () => !!(cur.value || nw.value || nw2.value));
     }
 
     renderPw();
-    Promise.all([loadSettings(), loadRelays()]).then(() => loadUsers()).then(() => {
-      const target = params.get("s");
-      if (target) { const el = document.getElementById(`set-${target}`); if (el) el.scrollIntoView({ block: "start" }); }
-    });
+    loadRelays();
+    loadSettings().then(() => loadUsers());   // danach: die Texte nennen den Submission-Port aus den Einstellungen
   };
 
   // ====================================================================================

@@ -89,7 +89,8 @@ class TestSmtpd:
                      "helo=<x.example>", "May  1 12:03:00"), NOW)
         assert ev == {"type": "reject", "ts": utc_ts(2024, 5, 1, 12, 3, 0), "client": "192.0.2.99",
                       "dsn": "5.7.1", "sender_domain": "evil.org", "rcpt_domain": "bar.com",
-                      "detail": "554 …@bar.com: Relay access denied"}
+                      "detail": "554 …@bar.com: Relay access denied",
+                      "reason": "not_whitelisted", "service": "smtp", "sasl_user": ""}
 
     def test_noqueue_reject_empty_sender(self):
         ev = parse_line(sys_line(
@@ -752,3 +753,188 @@ class TestTailerRobustness:
             stop.set(); th.join(5)
         assert sorted(r["qid"] for r in db.q("SELECT qid FROM deliveries")) == \
             ["AAAAAA01", "AAAAAA02", "AAAAAA03"]
+
+
+# ---------- Ablehnungen: echte Zeilen aus Postfix 3.7.11 (im Container provoziert) ----------
+P25, P587 = "postfix/smtpd[301]", "postfix/submission/smtpd[341]"
+
+
+def real(svc, msg, ts="May  1 12:00:02"):
+    return f"{ts} lb {svc}: {msg}"
+
+
+HELO = "proto=ESMTP helo=<client.example>"
+NOT_WHITELISTED = real(P25, "NOQUEUE: reject: RCPT from unknown[10.7.1.134]: 554 5.7.1 <unknown[10.7.1.134]>: Client host "
+                            "rejected: Access denied; from=<max.muster@sender.example> to=<erika@rcpt.example> " + HELO)
+AUTH_FAILED = real(P587, "warning: unknown[10.7.1.134]: SASL LOGIN authentication failed: (reason unavailable), "
+                         "sasl_username=max.muster@example.com")
+AUTH_REQUIRED = real(P587, "NOQUEUE: reject: RCPT from localhost[127.0.0.1]: 554 5.7.1 <erika@rcpt.example>: Recipient "
+                           "address rejected: Access denied; from=<max.muster@sender.example> to=<erika@rcpt.example> "
+                           + HELO)
+TLS_REQUIRED = real(P587, "disconnect from localhost[127.0.0.1] ehlo=1 mail=0/2 rcpt=0/2 data=0/1 quit=1 commands=2/7")
+TOO_LARGE = "NOQUEUE: reject: MAIL from localhost[127.0.0.1]: 552 5.3.4 Message size exceeds fixed limit; " \
+            "from=<max.muster@sender.example> " + HELO
+INVALID = real(P25, "NOQUEUE: reject: RCPT from localhost[127.0.0.1]: 554 5.7.1 <a>b@rcpt.example>: Recipient address "
+                    "rejected: invalid address; from=<max.muster@sender.example> to=<\"a>b\"@rcpt.example> " + HELO)
+RATE = real(P25, "warning: Connection rate limit exceeded: 31 from unknown[10.7.1.134] for service 2510")
+
+
+@pytest.mark.parametrize("line,want", [
+    (NOT_WHITELISTED, ("not_whitelisted", "smtp", "10.7.1.134", "", "5.7.1", "sender.example", "rcpt.example",
+                       "554 <unknown[10.7.1.134]>: Client host rejected: Access denied")),
+    (AUTH_FAILED, ("auth_failed", "submission", "10.7.1.134", "max.muster@example.com", "5.7.8", "", "",
+                   "535 5.7.8 SASL LOGIN authentication failed: (reason unavailable)")),
+    (AUTH_REQUIRED, ("auth_required", "submission", "127.0.0.1", "", "5.7.1", "sender.example", "rcpt.example",
+                     "554 …@rcpt.example: Recipient address rejected: Access denied")),
+    (TLS_REQUIRED, ("tls_required", "submission", "127.0.0.1", "", "5.7.0", "", "",
+                    "530 5.7.0 Must issue a STARTTLS command first (Verbindung: ehlo=1 mail=0/2 rcpt=0/2 data=0/1 "
+                    "quit=1 commands=2/7)")),
+    (real(P25, TOO_LARGE), ("too_large", "smtp", "127.0.0.1", "", "5.3.4", "sender.example", "(unbekannt)",
+                            "552 Message size exceeds fixed limit")),
+    (real(P587, TOO_LARGE), ("too_large", "submission", "127.0.0.1", "", "5.3.4", "sender.example", "(unbekannt)",
+                             "552 Message size exceeds fixed limit")),
+    # Adresse mit < >: Felder nicht trennbar -> nichts daraus übernehmen
+    (INVALID, ("invalid_address", "smtp", "127.0.0.1", "", "5.7.1", "(unbekannt)", "(unbekannt)",
+               "554 Recipient address rejected: invalid address")),
+    (real(P25, "warning: Illegal address syntax from localhost[127.0.0.1] in RCPT command: <erika@rcpt..example>"),
+     ("invalid_address", "smtp", "127.0.0.1", "", "5.1.3", "", "", "501 5.1.3 Bad recipient address syntax")),
+    (real(P25, "warning: Illegal address syntax from localhost[127.0.0.1] in MAIL command: <a b@sender.example>"),
+     ("invalid_address", "smtp", "127.0.0.1", "", "5.1.7", "", "", "501 5.1.7 Bad sender address syntax")),
+    (RATE, ("rate_limited", "smtp", "10.7.1.134", "", "4.7.0", "", "", "421 4.7.0 Connection rate limit exceeded: 31")),
+    (real(P587, "warning: Connection concurrency limit exceeded: 51 from unknown[10.7.1.134] for service 2511"),
+     ("rate_limited", "submission", "10.7.1.134", "", "4.7.0", "", "",
+      "421 4.7.0 Connection concurrency limit exceeded: 51")),
+    (real(P25, "NOQUEUE: reject: RCPT from localhost[127.0.0.1]: 452 4.3.1 Insufficient system storage; "
+               "from=<a@sender.example> to=<b@rcpt.example> " + HELO),
+     ("other", "smtp", "127.0.0.1", "", "4.3.1", "sender.example", "rcpt.example", "452 Insufficient system storage")),
+])
+def test_real_rejections(line, want):
+    ev = parse_line(line, NOW)
+    assert ev["type"] == "reject"
+    assert tuple(ev[k] for k in ("reason", "service", "client", "sasl_user", "dsn", "sender_domain", "rcpt_domain",
+                                 "detail")) == want
+
+
+@pytest.mark.parametrize("line", [
+    # Begleitzeilen derselben Ablehnung dürfen nicht noch einmal zählen
+    real(P25, "disconnect from unknown[10.7.1.134] ehlo=1 mail=1 rcpt=0/1 data=0/1 quit=1 commands=3/5"),
+    real(P587, "disconnect from localhost[127.0.0.1] ehlo=2 starttls=1 auth=0/1 mail=1 rcpt=0/1 quit=1 commands=5/7"),
+    real(P587, "disconnect from localhost[127.0.0.1] ehlo=2 starttls=1 auth=1 mail=0/1 quit=1 commands=5/6"),
+    real(P587, "disconnect from unknown[10.7.1.134] commands=0/0"),
+    real(P587, "disconnect from localhost[127.0.0.1] ehlo=1 quit=1 commands=2"),
+    real(P587, "lost connection after EHLO from localhost[127.0.0.1]"),
+    real(P25, "warning: hostname T3 does not resolve to address 10.7.1.134"),
+    real("postfix/cleanup[629]", "warning: mail_stream_cleanup: close error"),
+])
+def test_companion_lines_are_no_rejection(line):
+    assert parse_line(line, NOW) is None
+
+
+@pytest.mark.parametrize("msg,secrets", [
+    ("554 5.7.1 <max.muster>b@rcpt.example>: Recipient address rejected: invalid address; "
+     "from=<max.muster@sender.example> to=<\"max.muster>b\"@rcpt.example> " + HELO, ["muster"]),
+    ("554 5.7.1 <max muster<@sender.example>: Sender address rejected: invalid address; "
+     "from=<\"max muster<\"@sender.example> to=<erika@rcpt.example> " + HELO, ["muster", "erika"]),
+    ("554 5.7.1 <max muster@rcpt.example>: Recipient address rejected: Access denied; "
+     "from=<a@sender.example> to=<\"max muster\"@rcpt.example> " + HELO, ["max", "muster"]),
+    ("554 5.7.1 <postfach>: Recipient address rejected: Access denied; from=<> to=<postfach> " + HELO, ["postfach"]),
+    # vom Client gefälschte Felder
+    ("554 5.7.1 <x>, to=<y@sender.example>: Sender address rejected: invalid address; "
+     "from=<\"x>, to=<y\"@sender.example> to=<erika@rcpt.example> " + HELO, ["erika", "y"]),
+    ("554 5.7.1 <x; from=<z@evil@rcpt.example>: Recipient address rejected: invalid address; "
+     "from=<max.muster@sender.example> to=<\"x; from=<z@evil\"@rcpt.example> " + HELO, ["muster", "evil"]),
+])
+def test_local_parts_never_stored(msg, secrets):
+    ev = parse_line(real(P587, "NOQUEUE: reject: RCPT from localhost[127.0.0.1]: " + msg), NOW)
+    assert ev["reason"] == ("auth_required" if "Access denied" in msg else "invalid_address")
+    stored = f"{ev['sender_domain']}|{ev['rcpt_domain']}|{ev['detail'].replace('invalid address', '')}"
+    for s in secrets:
+        if len(s) > 1:
+            assert s not in stored, stored
+
+
+def test_reason_not_forgeable_by_plain_address():
+    """Fester Antworttext in der Adresse ändert den Grund nicht."""
+    ev = parse_line(real(P587, "NOQUEUE: reject: RCPT from u[1.2.3.4]: 554 5.7.1 <authentication failed size limit "
+                               "exceeded; from=@x.example>: Recipient address rejected: Access denied; from=<a@b.example> "
+                               "to=<\"authentication failed size limit exceeded; from=\"@x.example> " + HELO), NOW)
+    assert (ev["reason"], ev["sender_domain"], ev["rcpt_domain"]) == ("auth_required", "b.example", "x.example")
+
+
+def test_login_name_cleaned():
+    pre = "warning: u[1.2.3.4]: SASL PLAIN authentication failed: "
+    login = lambda rest: parse_line(real(P587, pre + rest), NOW)["sasl_user"]
+    assert login("Invalid base64 data in initial response, sasl_username=(unavailable)") == ""
+    assert login("(reason unavailable)") == ""                             # ältere Postfix-Versionen: ohne Namen
+    assert login("(reason unavailable), sasl_username=" + "x" * 300) == "x" * 64
+
+
+class TestRejectCounting:
+    @pytest.fixture
+    def ing(self, db):
+        return Ingest(db)
+
+    @staticmethod
+    def agg(db):
+        return {(r["reason"], r["service"], r["client"]): r["count"] for r in db.q("SELECT * FROM agg_reject")}
+
+    def test_auth_failure_with_disconnect_counts_once(self, ing, db):
+        ing.process([real(P587, "connect from unknown[10.7.1.134]"), AUTH_FAILED,
+                     real(P587, "disconnect from unknown[10.7.1.134] ehlo=2 starttls=1 auth=0/1 quit=1 commands=4/5")], NOW)
+        assert self.agg(db) == {("auth_failed", "submission", "10.7.1.134"): 1}
+        d = db.one("SELECT * FROM deliveries")
+        assert (d["status"], d["reason"], d["service"], d["sasl_user"]) == \
+            ("rejected", "auth_failed", "submission", "…@example.com")
+        assert db.one("SELECT sasl_user FROM agg_client")["sasl_user"] == ""     # frei gewählter Name nie im Schlüssel
+
+    @pytest.mark.parametrize("name,want", [
+        ("Max.Muster@Example.com", "Max.Muster@Example.com"),            # angelegter SMTP-Benutzer
+        ("erika@example.com", "…@example.com"), ('"a"@b"@example.com', "…@example.com"), ("x@", "…"), ("@", "…"),
+        ("max@muster@firma.de", "…@firma.de"), ("scanner", "scanner")])
+    def test_unknown_login_address_is_masked(self, ing, db, name, want):
+        db.x("INSERT INTO smtp_users(username,hash,created) VALUES('max.muster@example.com','x',0)")
+        ing.process([real(P587, "warning: unknown[10.7.1.134]: SASL PLAIN authentication failed: (reason unavailable), "
+                                "sasl_username=" + name)], NOW)
+        assert db.one("SELECT sasl_user FROM deliveries")["sasl_user"] == want
+
+    def test_unknown_client_goes_to_bucket(self, ing, db):
+        ing.process([TLS_REQUIRED.replace("localhost[127.0.0.1]", "unknown[unknown]")], NOW)
+        assert self.agg(db) == {("tls_required", "submission", "(unbekannt)"): 1}
+
+    @pytest.mark.parametrize("svc,service,sasl,user", [
+        (P25, "smtp", "", ""), (P587, "submission", ", sasl_method=PLAIN, sasl_username=scanner", "scanner")])
+    @pytest.mark.parametrize("text", ["queue file size limit exceeded",
+                                      "BDAT request from localhost[127.0.0.1] exceeds message size limit"])
+    def test_too_large_after_data(self, ing, db, svc, service, sasl, user, text):
+        ing.process([real(svc, "D049527563: client=localhost[127.0.0.1]" + sasl)], NOW)      # eigener Block
+        ing.process([real("postfix/cleanup[629]", "D049527563: message-id=<x@lb.test.example>"),
+                     real(svc, "warning: D049527563: " + text),
+                     real("postfix/cleanup[629]", "warning: mail_stream_cleanup: close error"),
+                     real(svc, "disconnect from localhost[127.0.0.1] ehlo=2 starttls=1 mail=1 rcpt=2 data=0/1 quit=1 "
+                               "commands=5/6")], NOW)
+        assert self.agg(db) == {("too_large", service, "127.0.0.1"): 1}
+        d = db.one("SELECT * FROM deliveries")
+        assert (d["sasl_user"], d["dsn"], d["detail"]) == (user, "5.3.4", "552 5.3.4 Error: message file too big")
+        assert db.one("SELECT COUNT(*) c FROM queue_meta")["c"] == 0
+
+    def test_too_large_without_client_line(self, ing, db):
+        ing.process([real(P25, "warning: D049527563: queue file size limit exceeded")], NOW)
+        assert self.agg(db) == {("too_large", "smtp", "(unbekannt)"): 1}
+
+    def test_rows_capped_across_reasons_counts_exact(self, ing, db):
+        ing.process([NOT_WHITELISTED] * 15 + [RATE] * 10, NOW)
+        assert self.agg(db) == {("not_whitelisted", "smtp", "10.7.1.134"): 15, ("rate_limited", "smtp", "10.7.1.134"): 10}
+        assert db.one("SELECT COUNT(*) c FROM deliveries")["c"] == logparse.REJECT_ROWS_PER_HOUR == 20
+
+    def test_distinct_clients_per_hour_bounded(self, ing, db, monkeypatch):
+        """Wechselnde Quelladressen (IPv6-/64) lassen die Tabellen nicht unbegrenzt wachsen."""
+        monkeypatch.setattr(logparse, "REJECT_CLIENTS_PER_HOUR", 3)
+        line = lambda i, ts="May  1 12:00:02": real(
+            P25, f"warning: Connection rate limit exceeded: 31 from unknown[2001:db8::{i:x}] for service 25", ts)
+        ing.process([line(i) for i in range(1, 60)] + [line(1)], NOW)
+        got = {r["client"]: r["count"] for r in db.q("SELECT client, count FROM agg_reject")}
+        assert got == {"2001:db8::1": 2, "2001:db8::2": 1, "2001:db8::3": 1, "(weitere)": 56}
+        assert {r["client"]: r["count"] for r in db.q("SELECT * FROM agg_client")} == got
+        assert db.one("SELECT COUNT(*) c FROM deliveries")["c"] == 4 + 20
+        ing.process([line(77, "May  1 13:00:02")], NOW)                    # neue Stunde
+        assert db.one("SELECT 1 FROM agg_reject WHERE client='2001:db8::4d'")

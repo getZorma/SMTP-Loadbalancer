@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, qid TEXT NOT NULL,
   sender_domain TEXT NOT NULL, rcpt_domain TEXT NOT NULL, relay_id INTEGER NOT NULL,
   status TEXT NOT NULL, dsn TEXT NOT NULL, delay REAL NOT NULL, size INTEGER NOT NULL,
-  client TEXT NOT NULL, sasl_user TEXT NOT NULL, detail TEXT NOT NULL);
+  client TEXT NOT NULL, sasl_user TEXT NOT NULL, detail TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '', service TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS deliveries_ts ON deliveries(ts);
 CREATE INDEX IF NOT EXISTS deliveries_relay ON deliveries(relay_id);
 CREATE TABLE IF NOT EXISTS agg_hour (
@@ -56,6 +57,10 @@ CREATE TABLE IF NOT EXISTS agg_hour (
   rcpt_domain TEXT NOT NULL, status TEXT NOT NULL,
   count INTEGER NOT NULL, bytes INTEGER NOT NULL,
   PRIMARY KEY (hour, relay_id, sender_domain, rcpt_domain, status)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS agg_reject (
+  hour INTEGER NOT NULL, reason TEXT NOT NULL, service TEXT NOT NULL, client TEXT NOT NULL,
+  count INTEGER NOT NULL,
+  PRIMARY KEY (hour, reason, service, client)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS agg_client (
   hour INTEGER NOT NULL, client TEXT NOT NULL, sasl_user TEXT NOT NULL,
   status TEXT NOT NULL, count INTEGER NOT NULL,
@@ -83,11 +88,15 @@ MIGRATIONS = [
     ("relays", "size_limit", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "created", "INTEGER NOT NULL DEFAULT 0"),
     ("queue_meta", "counted", "INTEGER NOT NULL DEFAULT 0"),
+    # Ablehnungen mit Grund und Dienst (Port 25/587); alte Zeilen: backfill_rejections
+    ("deliveries", "reason", "TEXT NOT NULL DEFAULT ''"),
+    ("deliveries", "service", "TEXT NOT NULL DEFAULT ''"),
 ]
 INDEXES = """
 CREATE INDEX IF NOT EXISTS deliveries_ts_rs ON deliveries(ts, relay_id, status);
 CREATE INDEX IF NOT EXISTS deliveries_relay_err ON deliveries(relay_id) WHERE status!='sent';
 CREATE INDEX IF NOT EXISTS deliveries_rejected ON deliveries(client, ts) WHERE status='rejected';
+CREATE INDEX IF NOT EXISTS deliveries_rejected_ts ON deliveries(ts) WHERE status='rejected';
 """
 
 
@@ -107,6 +116,8 @@ class DB:
             if col not in {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         self.conn.executescript(INDEXES)
+        from .logparse import backfill_rejections
+        backfill_rejections(self)
         for k, v in DEFAULT_SETTINGS.items():
             self.conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
         if path != ":memory:":

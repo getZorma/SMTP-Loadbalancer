@@ -1,19 +1,44 @@
-"""Konfiguration aus Umgebungsvariablen (.env, von setup.sh erzeugt)."""
+"""Konfiguration aus Umgebungsvariablen (.env, von setup.sh erzeugt).
+
+Seit 1.3 stehen nur noch Ports, Dashboard-Adresse und Zeitzone in .env. Hostname, erlaubte
+Netze, vertraute Proxys, Mailgröße, IP-Protokolle und Admin-Benutzer liegen in der Datenbank
+(settings.py); load() belegt sie nur mit Standardwerten vor."""
 import ipaddress
+import logging
 import os
 import re
 import socket
 from dataclasses import dataclass, field
 
+log = logging.getLogger("smtplb.config")
+
 PATH_RE = re.compile(r"/[A-Za-z0-9._/-]*")  # landet ungequotet in main.cf
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 
-MIN_PREFIX = {4: 8, 6: 32}  # größere Netze in MYNETWORKS wären praktisch ein offenes Relay
+MIN_PREFIX = {4: 8, 6: 32}  # größere Netze in mynetworks wären praktisch ein offenes Relay
+LOOPBACK = ["127.0.0.0/8", "::1/128"]   # immer in mynetworks, wird nicht gespeichert
+FALLBACK_HOSTNAME = "smtp-relay.localdomain"
 
 
 def valid_host(host: str) -> bool:
     return bool(HOST_RE.fullmatch(host or ""))
+
+
+def valid_mail_hostname(host: str) -> bool:
+    """Wie valid_hostname() in Postfix: mit einem anderen myhostname (rein numerisch wie 192.0.2.1,
+    leere oder zu lange Teile, Bindestrich am Rand eines Teils) beendet sich Postfix."""
+    return (valid_host(host) and not re.fullmatch(r"[0-9.]+", host)
+            and all(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", p) for p in host.split(".")))
+
+
+def default_hostname() -> str:
+    """FQDN des Hosts, wenn er gültig ist (Host-Netz: der Container sieht den Hostnamen des Servers)."""
+    try:
+        h = (socket.getfqdn() or "").strip().lower()
+    except OSError:
+        h = ""
+    return h if valid_mail_hostname(h) else FALLBACK_HOSTNAME
 
 
 def parse_ip(value: str) -> str:
@@ -26,7 +51,12 @@ def parse_ip(value: str) -> str:
 def parse_network(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
     if "%" in value:
         raise ValueError(f"Zonen-ID nicht erlaubt: {value!r}")
-    return ipaddress.ip_network(value.strip(), strict=False)
+    n = ipaddress.ip_network(value.strip(), strict=False)
+    if n.version == 6 and n.prefixlen >= 96 and n.network_address.ipv4_mapped is not None:
+        # ::ffff:10.0.0.0/104 -> 10.0.0.0/8: Postfix und das Dashboard sehen solche Clients als IPv4,
+        # und die Mindestgröße für IPv4 gilt auch in dieser Schreibweise (::ffff:0:0/96 = ganz IPv4)
+        return ipaddress.ip_network((n.network_address.ipv4_mapped, n.prefixlen - 96))
+    return n
 
 
 def parse_relay_spec(spec: str) -> dict:
@@ -94,43 +124,36 @@ class Config:
     def auth_socket(self): return os.path.join(self.run_dir, "dovecot-auth")
 
 
+def _env(name: str, default: str = "") -> str:
+    """Leere Werte zählen wie nicht gesetzte (Compose übergibt fehlende Schlüssel als KEY="")."""
+    v = os.environ.get(name, "")
+    return v if v.strip() else default
+
+
 def load() -> Config:
-    e = os.environ.get
-    hostname = (e("MAIL_HOSTNAME") or socket.getfqdn() or "smtp-relay.localdomain").lower()
-    if not valid_host(hostname):
-        raise SystemExit(f"MAIL_HOSTNAME ungültig: {hostname!r}")
-    try:
-        nets = parse_networks(e("MYNETWORKS", ""), min_prefix=True)
-    except ValueError as ex:
-        raise SystemExit(f"MYNETWORKS ungültig: {ex}")
-    for lo in ("127.0.0.0/8", "::1/128"):
-        if lo not in nets:
-            nets.insert(0, lo)
-    seed = [parse_relay_spec(s) for s in re.split(r"[,\s]+", e("RELAYS", "")) if s]
-    try:
-        proxies = [str(n.network_address) if n.prefixlen == n.max_prefixlen else str(n)
-                   for n in (parse_network(p) for p in re.split(r"[,\s]+",
-                                                                e("TRUSTED_PROXIES", "127.0.0.1,::1")) if p)]
-    except ValueError as ex:
-        raise SystemExit(f"TRUSTED_PROXIES ungültig (IPs oder Netze in CIDR-Schreibweise): {ex}")
-    data_dir = e("DATA_DIR", "/data")
+    data_dir = _env("DATA_DIR", "/data")
     if not PATH_RE.fullmatch(data_dir):
         raise SystemExit(f"DATA_DIR ungültig: {data_dir!r}")
-    protos = e("INET_PROTOCOLS", "all")
-    if protos not in ("all", "ipv4", "ipv6"):
-        protos = "all"
+    # RELAYS: einmaliger Startwert (seed_relays), danach verwaltet das Dashboard die Relays
+    seed = []
+    for spec in re.split(r"[,\s]+", _env("RELAYS")):
+        if not spec:
+            continue
+        try:
+            seed.append(parse_relay_spec(spec))
+        except ValueError as e:
+            log.warning("RELAYS: Eintrag %r übersprungen (%s) – Relays im Dashboard unter "
+                        "Einstellungen > Relays prüfen.", spec, e)
     return Config(
         data_dir=data_dir,
-        smtp_port=int(e("SMTP_PORT", "25")),
-        submission_port=int(e("SUBMISSION_PORT", "587")),
-        http_port=int(e("HTTP_PORT", "8443")),
-        dns_port=int(e("DNS_PORT", "5335")),
-        http_bind=e("HTTP_BIND", "0.0.0.0"),
-        hostname=hostname,
-        mynetworks=nets,
+        smtp_port=int(_env("SMTP_PORT", "25")),
+        submission_port=int(_env("SUBMISSION_PORT", "587")),
+        http_port=int(_env("HTTP_PORT", "8443")),
+        dns_port=int(_env("DNS_PORT", "5335")),
+        http_bind=_env("HTTP_BIND", "0.0.0.0"),
         relays_seed=seed,
-        message_size_limit=int(e("MESSAGE_SIZE_LIMIT", "52428800")),
-        admin_user=e("ADMIN_USER", "admin"),
-        trusted_proxies=proxies,
-        inet_protocols=protos,
+        # Standardwerte; settings.init() überlagert sie mit der Datenbank (bzw. dem Startwert)
+        hostname=default_hostname(),
+        mynetworks=list(LOOPBACK),
+        trusted_proxies=["127.0.0.1", "::1"],
     )

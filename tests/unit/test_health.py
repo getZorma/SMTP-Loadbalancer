@@ -51,6 +51,16 @@ def test_probe_ok(server):
     assert seen[0] == b"EHLO relay.example.org\r\n" and seen[1] == b"QUIT\r\n"
 
 
+def test_probe_uses_only_configured_protocols(server):
+    """Postfix mit inet_protocols=ipv6 erreicht ein IPv4-Relay nicht: Es darf nicht als "ok" gelten."""
+    port, _ = server()
+    ok, msg, _, _ = probe("127.0.0.1", port, "h", timeout=3, protocols="ipv6")
+    assert not ok and "nur ipv6" in msg
+    assert probe("127.0.0.1", port, "h", timeout=3, protocols="ipv4")[:3] == (True, "ok", "127.0.0.1")
+    ok, msg, _, _ = probe("127.0.0.1", 1, "h", timeout=3, protocols="ipv4")      # Port zu
+    assert not ok and msg
+
+
 def test_probe_bad_banner(server):
     port, _ = server(banner=b"554 no service\r\n")
     ok, msg, ip, _ = probe("127.0.0.1", port, "h", timeout=3)

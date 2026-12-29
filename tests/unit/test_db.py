@@ -5,6 +5,7 @@ import stat
 import pytest
 
 from smtplb.db import DB
+from smtplb.logparse import backfill_rejections
 
 
 def test_new_columns_and_indexes(tmp_path):
@@ -86,3 +87,76 @@ def test_failed_commit_rolls_back():
     with db.tx():                                                      # neue, eigene Transaktion
         db.x("INSERT INTO audit(ts,actor,action) VALUES(2,'a','bleibt')")
     assert [r["action"] for r in db.q("SELECT action FROM audit")] == ["bleibt"]
+
+
+# ---------- Ablehnungen aus der Version vor den Gründen ----------
+HOUR = 1714564800
+OLD = """
+    CREATE TABLE deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, qid TEXT NOT NULL,
+      sender_domain TEXT NOT NULL, rcpt_domain TEXT NOT NULL, relay_id INTEGER NOT NULL,
+      status TEXT NOT NULL, dsn TEXT NOT NULL, delay REAL NOT NULL, size INTEGER NOT NULL,
+      client TEXT NOT NULL, sasl_user TEXT NOT NULL, detail TEXT NOT NULL);
+    CREATE TABLE agg_client (hour INTEGER NOT NULL, client TEXT NOT NULL, sasl_user TEXT NOT NULL,
+      status TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (hour, client, sasl_user, status)) WITHOUT ROWID;
+"""
+WANT = {("10.0.0.1", "not_whitelisted", "smtp"): 30, ("10.0.0.2", "auth_required", "submission"): 3,
+        ("10.0.0.2", "too_large", ""): 2, ("10.0.0.3", "other", ""): 7}
+
+
+@pytest.fixture
+def old_db(tmp_path):
+    path = str(tmp_path / "db" / "old.sqlite")
+    os.makedirs(os.path.dirname(path))
+    c = sqlite3.connect(path)
+    c.executescript(OLD)
+    rows = [("10.0.0.1", "554 <unknown[10.0.0.1]>: Client host rejected: Access denied")] * 20 \
+        + [("10.0.0.2", "554 …@e.f: Recipient address rejected: Access denied")] * 3 \
+        + [("10.0.0.2", "552 Message size exceeds fixed limit")] * 2
+    c.executemany("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
+                  f"sasl_user,detail) VALUES({HOUR + 5},'','b.c','e.f',0,'rejected','5.7.1',0,0,?,'',?)", rows)
+    c.execute("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,sasl_user,"
+              f"detail) VALUES({HOUR + 5},'Q','b.c','e.f',1,'sent','2.0.0',0,0,'10.0.0.1','','250 ok')")
+    # 10.0.0.1: über der Begrenzung der Detailzeilen; 10.0.0.3: Detailzeilen schon gelöscht
+    c.executemany(f"INSERT INTO agg_client VALUES({HOUR},?,'',?,?)", [
+        ("10.0.0.1", "rejected", 30), ("10.0.0.2", "rejected", 5), ("10.0.0.3", "rejected", 7), ("10.0.0.1", "sent", 1)])
+    c.commit()
+    c.close()
+    return path
+
+
+def rejects(db):
+    return {(r["client"], r["reason"], r["service"]): r["count"] for r in db.q("SELECT * FROM agg_reject")}
+
+
+def test_backfill_old_rejections_once(old_db):
+    for _ in range(3):                                                  # jeder weitere Start: nichts doppelt
+        db = DB(old_db)
+        assert rejects(db) == WANT
+        assert db.one("SELECT COUNT(*) c FROM deliveries WHERE status='rejected' AND reason=''")["c"] == 0
+        assert db.one("SELECT reason FROM deliveries WHERE status='sent'")["reason"] == ""
+
+
+def test_backfill_after_crash_between_columns_and_backfill(old_db):
+    c = sqlite3.connect(old_db)
+    c.execute("ALTER TABLE deliveries ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+    c.execute("ALTER TABLE deliveries ADD COLUMN service TEXT NOT NULL DEFAULT ''")
+    c.commit()
+    c.close()
+    assert rejects(DB(old_db)) == WANT
+
+
+def test_backfill_adds_only_the_shortfall(old_db):
+    """Zwischenzeitlich lief wieder die alte Version: sie zählt nur in agg_client."""
+    db = DB(old_db)
+    db.x("UPDATE agg_client SET count=count+4 WHERE client='10.0.0.1' AND status='rejected'")
+    backfill_rejections(db)
+    assert rejects(db) == {**WANT, ("10.0.0.1", "not_whitelisted", "smtp"): 34}
+
+
+def test_failed_backfill_rolls_back_completely(old_db, monkeypatch):
+    from smtplb import logparse
+    monkeypatch.setattr(logparse, "REASON_SERVICE", None)               # Abbruch mittendrin
+    with pytest.raises(AttributeError):
+        DB(old_db)
+    monkeypatch.undo()
+    assert rejects(DB(old_db)) == WANT

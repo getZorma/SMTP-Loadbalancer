@@ -4,6 +4,7 @@
 Umgebung: CONTAINER, HTTP_PORT, SMTP_PORT, SUBMISSION_PORT, CTL_PORT, RELAY_PORTS (Komma),
 ADMIN_PASSWORD.
 """
+import collections
 import http.cookiejar
 import json
 import os
@@ -27,6 +28,7 @@ PW = os.environ["ADMIN_PASSWORD"]
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 failures = []
+passed = 0
 
 
 # ---------- Hilfen ----------
@@ -35,7 +37,9 @@ def log(msg):
 
 
 def check(cond, msg):
+    global passed
     if cond:
+        passed += 1
         log("OK   " + msg)
     else:
         log("FAIL " + msg)
@@ -86,9 +90,10 @@ def send(count, tag, sender="sender@absender-test.example", rcpt_domain="empfaen
     return r.returncode == 0, out
 
 
-def smtp_try(sender, rcpt, port=None, size=0):
+def smtp_try(sender, rcpt, port=None, size=0, body=b"Subject: check\r\n\r\nx\r\n", source=None):
     """Ein Einlieferungsversuch -> (code, text) der ersten Ablehnung bzw. (250, '') bei Annahme."""
-    with smtplib.SMTP("127.0.0.1", port or SMTP, local_hostname="client.test", timeout=30) as c:
+    with smtplib.SMTP("127.0.0.1", port or SMTP, local_hostname="client.test", timeout=30,
+                      source_address=(source, 0) if source else None) as c:
         c.ehlo()
         opts = [f"SIZE={size}"] if size and c.has_extn("size") else []
         code, msg = c.mail(f"<{sender}>", opts)
@@ -97,8 +102,24 @@ def smtp_try(sender, rcpt, port=None, size=0):
         code, msg = c.rcpt(f"<{rcpt}>")
         if code != 250:
             return code, msg.decode(errors="replace")
-        code, msg = c.data(b"Subject: check\r\n\r\nx\r\n")
+        code, msg = c.data(body)
         return code, msg.decode(errors="replace") if code != 250 else ""
+
+
+def banner(port=None):
+    c = smtplib.SMTP(timeout=15)
+    try:
+        code, msg = c.connect("127.0.0.1", port or SMTP)
+        return msg.decode(errors="replace") if code == 220 else ""
+    finally:
+        try:
+            c.quit()
+        except smtplib.SMTPException:
+            pass
+
+
+def postconf(name):
+    return docker("exec", C, "postconf", "-h", name).stdout.strip()
 
 
 def wait_for(pred, timeout, what, interval=1.0):
@@ -146,15 +167,35 @@ def queue_count():
 
 
 def local_nonloopback_ip():
+    """Eigene Adresse dieses Hosts (Standardroute, sonst die der Docker-Bridge)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("192.0.2.1", 9))
         ip = s.getsockname()[0]
-        return None if ip.startswith("127.") else ip
+        if not ip.startswith(("127.", "0.")):
+            return ip
     except OSError:
-        return None
+        pass
     finally:
         s.close()
+    r = docker("network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", "bridge", check=False)
+    return next((x for x in r.stdout.split() if "." in x), None)
+
+
+def fence(tag):
+    """Wartet, bis der Dienst alles ausgewertet hat, was bis jetzt im Postfix-Log steht: Eine Mail mit
+    eigener Absenderdomain ist zugestellt und in der Datenbank (das Log wird der Reihe nach gelesen)."""
+    dom = f"fence-{tag}.example"
+    ok, out = send(1, "fence", sender=f"a@{dom}")
+    r = wait_for(lambda: any(i["status"] == "sent" for i in api("GET", f"/api/deliveries?q={dom}")["items"]),
+                 60, f"Auswertung des Logs bis {dom}")
+    return check(ok and r is not None, f"Log ausgewertet bis {dom}" + ("" if ok else f" ({out})"))
+
+
+def client_reasons(client):
+    """Genaue Zahlen je Grund für einen Client aus der Zusammenfassung."""
+    j = api("GET", "/api/rejections?range=24h")
+    return next((c["reasons"] for c in j["clients"] if c["client"] == client), {})
 
 
 # ---------- Szenario ----------
@@ -173,12 +214,16 @@ def main():
     api("PUT", "/api/settings", {"health_interval": 10, "dnsbl_enabled": 0})
     st = api("GET", "/api/settings")
     check(st["health_interval"] == 10, "health_interval = 10 s gesetzt")
+    # Startwerte aus der Umgebung (run.sh) sind beim ersten Start in die Datenbank übernommen
+    check(st["mail_hostname"] == "lb.test.example" and st["mynetworks"] == ["198.51.100.0/24"],
+          f"Startwerte übernommen: {st['mail_hostname']} / {st['mynetworks']}")
+    check(api("GET", "/api/health").get("settings_in_db") is True, "/api/health meldet settings_in_db")
     check("zen.spamhaus.org" in st["dnsbl_zones"].split(), "zen.spamhaus.org ist Standard-Blacklist")
 
     # 1) 2 von 4 aktiv
     ov = wait_for(lambda: (o := overview()) and all(r["health_ts"] for r in o["relays"]) and o, 30,
                   "erste Erreichbarkeitsprüfung") or overview()
-    check(len(ov["relays"]) == 4, f"4 Relays angelegt ({len(ov['relays'])})")
+    check(len(ov["relays"]) == 4, f"4 Relays angelegt, ungültiger Eintrag in RELAYS übersprungen ({len(ov['relays'])})")
     check(ov["target_active"] == 2, f"Ziel: 2 aktiv (target_active={ov['target_active']})")
     act = active_ports(ov)
     check(len(act) == 2, f"2 Relays aktiv: {act}")
@@ -394,8 +439,86 @@ def main():
         s = wait_for(lambda: (x := api("GET", "/api/stats?range=24h"))["totals"]["rejected"] >= 1 and x,
                      20, "Ablehnung in der Statistik")
         check(s is not None, "Ablehnung in der Statistik gezählt")
+
+        # 9b) Netz über das Dashboard erlauben: wirkt ohne Neustart, Entfernen sperrt wieder
+        base = counts()
+        started = docker("inspect", "-f", "{{.RestartCount}} {{.State.StartedAt}}", C).stdout
+        api("PUT", "/api/settings", {"mynetworks": ["198.51.100.0/24", f"{ip}/32"]})
+        check(f"{ip}/32" in postconf("mynetworks"), f"mynetworks in main.cf: {postconf('mynetworks')}")
+        r = wait_for(lambda: send(1, "mynet", host=ip)[0], 20, f"Annahme von {ip}", interval=2)
+        check(r is not None, f"Port {SMTP} von {ip} nach Freigabe im Dashboard angenommen (ohne Neustart)")
+        got = wait_delivered(base, 1, timeout=60)
+        check(sum(got.values()) >= 1, f"Mail von {ip} zugestellt: {got}")
+        api("PUT", "/api/settings", {"mynetworks": "198.51.100.0/24"})
+        r = wait_for(lambda: send(1, "x", host=ip, expect_fail=True)[0], 20, f"Ablehnung von {ip}", interval=2)
+        check(r is not None, f"Port {SMTP} von {ip} nach Entfernen wieder abgelehnt")
+        check(docker("inspect", "-f", "{{.RestartCount}} {{.State.StartedAt}}", C).stdout == started,
+              "Container lief dabei ohne Neustart durch")
+
+        # Ansicht "Abgelehnt": Grund und genaue Zahl für diesen Client
+        fence("ip1")
+        before = client_reasons(ip)
+        for _ in range(3):
+            send(1, "x", host=ip, expect_fail=True)
+        fence("ip2")
+        after = client_reasons(ip)
+        check(set(after) == {"not_whitelisted"} and after["not_whitelisted"] == before.get("not_whitelisted", 0) + 3,
+              f"/api/rejections: 3 weitere not_whitelisted von {ip} ({before} -> {after})")
+        items = api("GET", f"/api/rejections?client={ip}&reason=not_whitelisted&service=smtp")["items"]
+        check(3 <= len(items) <= after["not_whitelisted"] and all(i["client"] == ip for i in items),
+              f"Einzeleinträge für {ip}: {len(items)} (Dienst smtp)")      # höchstens 20 je Stunde
     else:
         log("SKIP keine Nicht-Loopback-Adresse gefunden")
+
+    # 9b2) Gründe mit Dienst und genauer Zahl; eigene Loopback-Adresse als Client, damit nichts aus
+    # früheren Schritten mitzählt
+    rej_ip = "127.0.0.21"
+    src = ["--source", rej_ip]
+    for _ in range(2):
+        ok, out = send(1, "x", port=SUB, expect_fail=True,
+                       extra=[*src, "--starttls", "--user", "erika.fremd@nirgendwo.example", "--password", "geraten-geraten"])
+        check(ok, f"unbekannter Login abgelehnt ({out})")
+    for _ in range(3):
+        ok, out = send(1, "x", port=SUB, expect_fail=True, extra=[*src, "--starttls"])
+        check(ok, f"Port {SUB} ohne Login abgelehnt ({out})")
+    for _ in range(4):
+        ok, out = send(1, "x", port=SUB, expect_fail=True, extra=src)
+        check(ok and "530" in out, f"Port {SUB} ohne STARTTLS abgelehnt ({out})")
+    api("PUT", "/api/settings", {"message_size_limit": 1024 * 1024})
+
+    def announced():
+        with smtplib.SMTP("127.0.0.1", SMTP, local_hostname="client.test", timeout=30) as c:
+            c.ehlo()
+            return c.esmtp_features.get("size") == str(1024 * 1024)
+    check(wait_for(announced, 30, "SIZE 1048576 im EHLO") is not None, "geänderte Mailgröße steht im EHLO")
+    code, msg = smtp_try("a@absender-test.example", "b@empfaenger-test.example", size=2 * 1024 * 1024, source=rej_ip)
+    check(code == 552, f"zu groß laut SIZE: {code} {msg[:60]}")
+    code, msg = smtp_try("a@absender-test.example", "b@empfaenger-test.example", source=rej_ip,
+                         body=b"Subject: gross\r\n\r\n" + (b"x" * 70 + b"\r\n") * 20000)
+    check(code == 552, f"zu groß erst bei DATA: {code} {msg[:60]}")
+    api("PUT", "/api/settings", {"message_size_limit": 50 * 1024 * 1024})
+    fence("gruende")
+    want = {("auth_failed", "submission"): 2, ("auth_required", "submission"): 3, ("tls_required", "submission"): 4,
+            ("too_large", "smtp"): 2}
+    j = api("GET", f"/api/rejections?range=24h&client={rej_ip}")
+    got = dict(collections.Counter((i["reason"], i["service"]) for i in j["items"]))
+    check(got == want, f"/api/rejections: Gründe je Dienst von {rej_ip}: {got}")
+    c = next((c for c in j["clients"] if c["client"] == rej_ip), None)
+    check(c is not None and c["count"] == 11 and c["services"] == ["smtp", "submission"]
+          and c["reasons"] == {r: n for (r, _), n in want.items()}, f"Summen von {rej_ip}: {c}")
+    logins = {i["sasl_user"] for i in j["items"] if i["reason"] == "auth_failed"}
+    check(logins == {"…@nirgendwo.example"}, f"fremder Login ohne Postfach gespeichert: {logins}")
+    st = {i["status"] for i in api("GET", "/api/deliveries?rejected=0&limit=1000")["items"]}
+    check("sent" in st and "rejected" not in st, f"Zustellungen ohne Ablehnungen: {st}")
+    found = api("GET", f"/api/deliveries?q={rej_ip}")["items"]
+    check(len(found) == 11, f"die Suche in den Zustellungen findet die Ablehnungen ({len(found)})")
+
+    # 9c) Hostname über das Dashboard: SMTP-Banner ändert sich ohne Neustart
+    check(banner().startswith("lb.test.example"), f"Banner vorher: {banner()!r}")
+    api("PUT", "/api/settings", {"mail_hostname": "neu.test.example"})
+    b = wait_for(lambda: (x := banner()).startswith("neu.test.example") and x, 20, "neues Banner", interval=1)
+    check(b is not None, f"SMTP-Banner nach Änderung im Dashboard: {b!r}")
+    check(postconf("myhostname") == "neu.test.example", f"myhostname = {postconf('myhostname')}")
 
     # 10) Kein Relay verfügbar -> annehmen und zurückstellen; Queue übersteht Neustart
     ids = [r["id"] for r in overview()["relays"]]
@@ -411,6 +534,24 @@ def main():
     check(q == q0 + 3, f"3 Mails zurückgestellt (Queue: {q}, vorher {q0})")
     check(sum(counts().values()) == sum(base.values()), "nichts zugestellt")
 
+    # 10a) inet_protocols: Postfix braucht stop + start; die Warteschlange bleibt erhalten
+    api("PUT", "/api/settings", {"inet_protocols": "ipv4"})
+    check(postconf("inet_protocols") == "ipv4", f"inet_protocols = {postconf('inet_protocols')}")
+    check(wait_for(lambda: banner().startswith("neu.test.example"), 30, "Postfix nach Neustart") is not None,
+          "Postfix nimmt nach dem Neustart (inet_protocols=ipv4) wieder an")
+    check(queue_count() == q, f"Warteschlange übersteht den Postfix-Neustart ({queue_count()} == {q})")
+    out = docker("logs", "--since", "2m", C).stdout + docker("logs", "--since", "2m", C).stderr
+    check("Postfix neu gestartet (inet_protocols = ipv4)" in out, "Log: Postfix neu gestartet (stop + start)")
+    api("PUT", "/api/settings", {"inet_protocols": "all"})
+    check(postconf("inet_protocols") == "all" and
+          wait_for(lambda: banner().startswith("neu.test.example"), 30, "Postfix nach Neustart") is not None,
+          "inet_protocols wieder all, Postfix nimmt an")
+    time.sleep(16)      # ein Watchdog-Durchlauf (15 s): Container läuft weiter
+    check(docker("inspect", "-f", "{{.State.Running}}", C).stdout.strip() == "true",
+          "Container läuft nach den Postfix-Neustarts weiter (Watchdog)")
+    api("PUT", "/api/settings", {"message_size_limit": 30 * 1024 * 1024, "mynetworks": "203.0.113.0/24",
+                                 "trusted_proxies": "192.0.2.20", "admin_user": "chef"})
+
     log("Container neu starten (docker stop/start)")
     docker("stop", "-t", "30", C)
     code = docker("inspect", "-f", "{{.State.ExitCode}}", C).stdout.strip()
@@ -418,8 +559,24 @@ def main():
     docker("start", C)
     if not wait_for(lambda: _healthy(), 60, "API nach Neustart"):
         fatal("Container kommt nach Neustart nicht hoch")
-    api("POST", "/api/login", {"username": "admin", "password": PW})
+    api("POST", "/api/login", {"username": "admin", "password": PW}, expect=401)    # Startwert gilt nicht mehr
+    api("POST", "/api/login", {"username": "chef", "password": PW})
     check(queue_count() == q, "Warteschlange hat den Neustart überstanden")
+    # 10b) Einstellungen aus dem Dashboard gelten nach dem Neustart weiter, obwohl die Umgebung
+    # des Containers noch die alten Startwerte enthält (die Datenbank gewinnt)
+    st = api("GET", "/api/settings")
+    env = docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", C).stdout
+    check(all(x in env.split("\n") for x in ("MAIL_HOSTNAME=lb.test.example", "MYNETWORKS=198.51.100.0/24",
+                                             "MESSAGE_SIZE_LIMIT=52428800", "TRUSTED_PROXIES=127.0.0.1", "ADMIN_USER=admin")),
+          "Container-Umgebung enthält noch die alten Startwerte")
+    check(st["mail_hostname"] == "neu.test.example" and st["inet_protocols"] == "all"
+          and st["message_size_limit"] == 30 * 1024 * 1024,
+          f"nach Neustart gilt die DB: {st['mail_hostname']}, {st['inet_protocols']}, {st['message_size_limit']}")
+    check(st["mynetworks"] == ["203.0.113.0/24"] and st["trusted_proxies"] == ["192.0.2.20"] and st["admin_user"] == "chef",
+          f"ebenso Netze, Proxys, Admin: {st['mynetworks']}, {st['trusted_proxies']}, {st['admin_user']}")
+    check(postconf("mynetworks") == "127.0.0.0/8 [::1]/128 203.0.113.0/24", f"main.cf: {postconf('mynetworks')}")
+    check(banner().startswith("neu.test.example"), f"Banner nach Neustart: {banner()!r}")
+    check(postconf("myhostname") == "neu.test.example", "myhostname nach Neustart aus der DB")
     for i in ids[:2]:
         api("POST", f"/api/relays/{i}/unblock")
     got = wait_delivered(base, 3, timeout=60)
@@ -436,7 +593,7 @@ def main():
     time.sleep(8)
     st = docker("inspect", "-f", "{{.State.Running}} {{.RestartCount}}", C).stdout.strip()
     check(st.startswith("true") and _healthy(), f"nach docker kill wieder gesund ({st})")
-    api("POST", "/api/login", {"username": "admin", "password": PW})
+    api("POST", "/api/login", {"username": "chef", "password": PW})
     base = counts()
     ok, out = send(3, "afterkill")
     check(ok, f"nach docker kill: Port {SMTP} nimmt an ({out})")
@@ -459,7 +616,7 @@ def main():
         for f in failures:
             print("  - " + f)
         sys.exit(1)
-    log("Alle Prüfungen bestanden")
+    log(f"Alle {passed} Prüfungen bestanden")
 
 
 def _healthy():

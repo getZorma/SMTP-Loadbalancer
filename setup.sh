@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-SETUP_VERSION="1.2.0"
+SETUP_VERSION="1.3.0"
 
 GITHUB_REPO="getZorma/SMTP-Loadbalancer"
 DEFAULT_IMAGE="ghcr.io/getzorma/smtp-loadbalancer:latest"
@@ -25,34 +25,43 @@ MARKER="# smtp-relay-setup"
 HEALTH_TIMEOUT=90
 BACKUP_KEEP=14
 
-# Schlüssel der .env: "NAME|Standardwert|Kommentar"
+# Schlüssel der .env: "NAME|Standardwert|Kommentar". Seit 1.3 steht in .env nur noch, was vor dem
+# Start des Dienstes feststehen muss; alles andere wird im Dashboard unter Einstellungen gepflegt.
 ENV_KEYS=(
-  "MAIL_HOSTNAME||Vollqualifizierter Hostname (FQDN), mit dem sich der Loadbalancer per SMTP meldet"
-  "RELAYS||Optionale Start-Liste der Relays (host[:port][=öffentliche_IP], kommagetrennt). Wirkt nur beim ersten Start; verwaltet werden die Relays im Dashboard"
-  "MYNETWORKS||Netze (CIDR, komma-/leerzeichengetrennt), die über SMTP_PORT ohne Anmeldung senden dürfen"
-  "SMTP_PORT|25|SMTP-Port ohne Anmeldung (nur für MYNETWORKS)"
+  "SMTP_PORT|25|SMTP-Port ohne Anmeldung (nur für die im Dashboard erlaubten Netze)"
   "SUBMISSION_PORT|587|Submission-Port (STARTTLS + Anmeldung)"
   "HTTP_PORT|8443|Dashboard-Port – unverschlüsseltes HTTP, per Firewall nur für den Reverse-Proxy freigeben"
   "HTTP_BIND|0.0.0.0|Adresse, an die das Dashboard bindet (127.0.0.1 = nur lokal)"
   "DNS_PORT|5335|Port des internen DNS-Resolvers (lauscht nur auf 127.0.0.1)"
-  "TRUSTED_PROXIES|127.0.0.1,::1|IPs oder Netze (CIDR) des Reverse-Proxys, dessen X-Forwarded-For vertraut wird"
-  "MESSAGE_SIZE_LIMIT|52428800|Maximale Mailgröße in Bytes (52428800 = 50 MB)"
-  "ADMIN_USER|admin|Benutzername für das Dashboard (Passwort ändern: ./setup.sh passwd)"
   "TZ|Europe/Berlin|Zeitzone"
-  "INET_PROTOCOLS|all|IP-Protokolle für Postfix: all, ipv4 oder ipv6"
-  "SMTPLB_IMAGE||Optional: anderes Image/Tag (Standard: ${DEFAULT_IMAGE})"
-  "SMTPLB_CONTAINER||Optional: Containername (Standard: ${DEFAULT_CONTAINER})"
-  "GITHUB_TOKEN||Optional: GitHub-Token (read:packages, contents:read) – nur nötig, wenn Repo/Image privat sind"
-  "SMTPLB_BRANCH|main|Branch, aus dem sich setup.sh aktualisiert"
 )
-# Diese Schlüssel werden bei der Installation abgefragt und bei Updates nicht ergänzt.
-PROMPTED_KEYS=" MAIL_HOSTNAME RELAYS MYNETWORKS HTTP_BIND "
+# Optionale Schlüssel für setup.sh selbst ("NAME|Kommentar"): nur in .env, wenn bei der Installation
+# gesetzt (sonst gilt der Standard); werden bei Updates nicht ergänzt.
+OPTIONAL_KEYS=(
+  "SMTPLB_IMAGE|Optional: anderes Image/Tag (Standard: ${DEFAULT_IMAGE})"
+  "SMTPLB_CONTAINER|Optional: Containername (Standard: ${DEFAULT_CONTAINER})"
+  "SMTPLB_BRANCH|Optional: Branch, aus dem sich setup.sh aktualisiert (Standard: main)"
+  "GITHUB_TOKEN|Optional: GitHub-Token (read:packages, contents:read) – nur nötig, wenn Repo/Image privat sind"
+)
+# Startwerte ("NAME|Kommentar"): liegen seit 1.3 in der Datenbank. Sie stehen nur bis zum ersten
+# erfolgreichen Start in .env (Installation bzw. .env einer älteren Version); sobald der Dienst sie
+# übernommen hat, entfernt setup.sh sie wieder (strip_seed_keys). Images vor 1.3 lesen sie bei
+# jedem Start aus .env (siehe check_image_env).
+SEED_KEYS=(
+  "MAIL_HOSTNAME|Hostname (FQDN), mit dem sich der Loadbalancer per SMTP meldet"
+  "MYNETWORKS|Netze (CIDR), die über SMTP_PORT ohne Anmeldung senden dürfen"
+  "RELAYS|Relays (host[:port][=öffentliche_IP], kommagetrennt)"
+  "TRUSTED_PROXIES|IPs oder Netze des Reverse-Proxys, dessen X-Forwarded-For vertraut wird"
+  "MESSAGE_SIZE_LIMIT|Maximale Mailgröße in Bytes"
+  "INET_PROTOCOLS|IP-Protokolle für Postfix: all, ipv4 oder ipv6"
+  "ADMIN_USER|Benutzername für das Dashboard"
+)
+SEED_NAMES=(MAIL_HOSTNAME MYNETWORKS RELAYS TRUSTED_PROXIES MESSAGE_SIZE_LIMIT INET_PROTOCOLS ADMIN_USER)
+# Wird bei der Installation abgefragt und bei Updates nicht ergänzt.
+PROMPTED_KEYS=" HTTP_BIND "
 # Nur diese Schlüssel gelangen in den Container (explizite environment-Liste in der
 # docker-compose.yml, siehe config.py). GITHUB_TOKEN, SMTPLB_* bleiben auf dem Host.
-RUNTIME_KEYS=(
-  MAIL_HOSTNAME RELAYS MYNETWORKS SMTP_PORT SUBMISSION_PORT HTTP_PORT HTTP_BIND DNS_PORT
-  TRUSTED_PROXIES MESSAGE_SIZE_LIMIT ADMIN_USER TZ INET_PROTOCOLS
-)
+RUNTIME_KEYS=(SMTP_PORT SUBMISSION_PORT HTTP_PORT HTTP_BIND DNS_PORT TZ "${SEED_NAMES[@]}")
 
 # Laufzeitzustand
 SELF=""
@@ -65,6 +74,8 @@ declare -A CFG=()
 declare -A VALUES=()
 NORMALIZED=""
 ERRMSG=""
+IMAGE_OLD=0     # 1 = Image liest Hostname, Netze … noch aus .env (vor 1.3)
+ENV_BACKUP=""   # Name der in diesem Lauf angelegten .env-Sicherung
 PW=""
 PW_ENV=""
 
@@ -99,7 +110,7 @@ smtp-relay setup.sh ${SETUP_VERSION}
 Verwendung: ./setup.sh <Befehl> [Optionen]
 
 Befehle:
-  install                Erstinstallation (fragt Hostname, Relays, Netze, Passwort)
+  install                Erstinstallation (fragt Hostname, Relays, Netze, Dashboard-Adresse, Passwort)
   update                 setup.sh und Image aktualisieren, Container neu starten
     --no-self-update       setup.sh dabei nicht aktualisieren
   self-update            nur setup.sh aktualisieren
@@ -107,9 +118,9 @@ Befehle:
   logs [-f]              Container-Logs (-f: fortlaufend)
   start | stop           Container starten / anhalten
   restart                Container neu erstellen (übernimmt Änderungen an .env)
-  reconfigure            Einstellungen der Installation erneut abfragen (vorbelegt mit den
+  reconfigure            Dashboard-Adresse, Ports und Zeitzone erneut abfragen (vorbelegt mit den
                          aktuellen Werten), .env anpassen und Container neu starten
-  passwd                 neues Admin-Passwort für das Dashboard setzen
+  passwd                 neues Admin-Passwort für das Dashboard setzen (zeigt auch den Benutzernamen)
   backup                 Sicherung nach backups/ (Datenbank, TLS, .env; ohne Warteschlange; die neuesten ${BACKUP_KEEP} bleiben)
   uninstall [--purge]    Container und Image entfernen (--purge: auch alle Daten)
   version                Versionen anzeigen
@@ -119,11 +130,15 @@ Nicht-interaktive Installation (alle Werte als Umgebungsvariablen):
   read -rs ADMIN_PASSWORD; export ADMIN_PASSWORD
   MAIL_HOSTNAME=relay.example.com RELAYS=mx1.example.com,mx2.example.com:2525 \\
   MYNETWORKS=10.0.0.0/8 ./setup.sh install
+  (optional außerdem: HTTP_BIND, SMTP_PORT, SUBMISSION_PORT, HTTP_PORT, DNS_PORT, TZ,
+   TRUSTED_PROXIES, MESSAGE_SIZE_LIMIT, INET_PROTOCOLS, ADMIN_USER, SMTPLB_IMAGE, SMTPLB_CONTAINER)
 
 Mit sudo bleiben Umgebungsvariablen nur erhalten mit: sudo --preserve-env=ADMIN_PASSWORD,MAIL_HOSTNAME,RELAYS,MYNETWORKS ./setup.sh install
 (das Passwort nie in der Kommandozeile übergeben, dort sehen es andere Benutzer in "ps").
 
-Konfiguration: .env (danach ./setup.sh restart). Daten: data/ (inkl. Mail-Warteschlange).
+Konfiguration: .env nur für Ports, Dashboard-Adresse und Zeitzone (danach ./setup.sh restart).
+Hostname, erlaubte Netze, Relays, vertraute Proxys, Mailgröße und Admin-Benutzer: im Dashboard
+unter Einstellungen (wirkt sofort). Daten: data/ (inkl. Mail-Warteschlange).
 EOF
 }
 
@@ -270,6 +285,25 @@ app_version() {
   printf '%s' "${v:-–}"
 }
 
+# Einstellung aus der Datenbank des laufenden Dienstes (smtplb get); leer, wenn nicht verfügbar
+# (Container läuft nicht oder Image älter als 1.3)
+container_get() {
+  local v=""
+  if container_running; then
+    v=$(dc exec -T "$SERVICE" smtplb get "$1" 2>/dev/null | tr -d '\r' | tail -n 1) || v=""
+  fi
+  printf '%s' "$v"
+}
+
+# Geltender Wert: aus der Datenbank; ein Image vor 1.3 kennt "smtplb get" nicht, dann gilt .env
+service_value() { # service_value <Name in der DB> <Schlüssel in .env> [Standard]
+  if [[ -n $(container_get mail_hostname) ]]; then
+    container_get "$1"
+  else
+    cfg "$2" "${3:-}"
+  fi
+}
+
 server_ip() {
   local ip=""
   # Quell-IP der Standardroute (hostname -I würde oft eine Docker-Bridge-Adresse zuerst nennen)
@@ -324,24 +358,24 @@ v_relays() {
   NORMALIZED=$(IFS=,; printf '%s' "${out[*]}")
 }
 
-# shellcheck disable=SC2317
-v_networks() {
-  local n out=() addr pfx
-  for n in ${1//,/ }; do
+# _v_netlist <Mindestgröße prüfen 0|1> <Wert>: IPs/Netze, komma- oder leerzeichengetrennt
+_v_netlist() {
+  local strict=$1 n out=() addr pfx
+  for n in ${2//,/ }; do
     addr=${n%%/*}; pfx=""
     [[ $n == */* ]] && pfx=${n#*/}
     if valid_ipv4 "$addr"; then
-      if [[ -n $pfx ]] && ! { [[ $pfx =~ ^[0-9]{1,2}$ ]] && (( 10#$pfx >= 1 && 10#$pfx <= 32 )); }; then
-        ERRMSG="ungültiges Präfix in '$n' (1–32)"; return 1
+      if [[ -n $pfx ]] && ! { [[ $pfx =~ ^[0-9]{1,2}$ ]] && (( 10#$pfx >= 0 && 10#$pfx <= 32 )); }; then
+        ERRMSG="ungültiges Präfix in '$n' (0–32)"; return 1
       fi
-      if [[ -n $pfx ]] && (( 10#$pfx < 8 )); then
+      if (( strict )) && [[ -n $pfx ]] && (( 10#$pfx < 8 )); then
         ERRMSG="'$n' ist zu groß (mindestens /8) – das wäre praktisch ein offenes Relay"; return 1
       fi
     elif valid_ipv6 "$addr"; then
-      if [[ -n $pfx ]] && ! { [[ $pfx =~ ^[0-9]{1,3}$ ]] && (( 10#$pfx >= 1 && 10#$pfx <= 128 )); }; then
-        ERRMSG="ungültiges Präfix in '$n' (1–128)"; return 1
+      if [[ -n $pfx ]] && ! { [[ $pfx =~ ^[0-9]{1,3}$ ]] && (( 10#$pfx >= 0 && 10#$pfx <= 128 )); }; then
+        ERRMSG="ungültiges Präfix in '$n' (0–128)"; return 1
       fi
-      if [[ -n $pfx ]] && (( 10#$pfx < 32 )); then
+      if (( strict )) && [[ -n $pfx ]] && (( 10#$pfx < 32 )); then
         ERRMSG="'$n' ist zu groß (mindestens /32) – das wäre praktisch ein offenes Relay"; return 1
       fi
     else
@@ -352,7 +386,14 @@ v_networks() {
   NORMALIZED=$(IFS=,; printf '%s' "${out[*]+"${out[*]}"}")
 }
 
+# shellcheck disable=SC2317
+v_networks() { _v_netlist 1 "$1"; }
+
+# shellcheck disable=SC2317
+v_proxies() { _v_netlist 0 "$1"; }
+
 # Validierung der übrigen .env-Werte (aus Umgebungsvariablen bei der Installation)
+# shellcheck disable=SC2317
 v_bind() { v_key HTTP_BIND "$1"; }
 
 v_key() {
@@ -364,9 +405,18 @@ v_key() {
     HTTP_BIND)
       valid_ipv4 "$v" || valid_ipv6 "$v" || [[ $v == "::" ]] || { ERRMSG="HTTP_BIND muss eine IP-Adresse sein"; return 1; } ;;
     MESSAGE_SIZE_LIMIT)
-      [[ $v =~ ^[0-9]+$ ]] || { ERRMSG="MESSAGE_SIZE_LIMIT muss eine Zahl (Bytes) sein"; return 1; } ;;
+      { [[ $v =~ ^[0-9]{1,10}$ ]] && (( 10#$v >= 1048576 && 10#$v <= 1073741824 )); } \
+        || { ERRMSG="MESSAGE_SIZE_LIMIT muss eine Zahl (Bytes) zwischen 1048576 (1 MiB) und 1073741824 (1 GiB) sein"; return 1; } ;;
     ADMIN_USER)
-      [[ $v =~ ^[A-Za-z0-9._@-]+$ ]] || { ERRMSG="ADMIN_USER enthält ungültige Zeichen"; return 1; } ;;
+      [[ $v =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || { ERRMSG="ADMIN_USER: 1 bis 64 Zeichen, erlaubt sind A-Z a-z 0-9 . _ @ -"; return 1; } ;;
+    MAIL_HOSTNAME)
+      v_hostname "$v" || { ERRMSG="MAIL_HOSTNAME: $ERRMSG"; return 1; } ;;
+    MYNETWORKS)
+      v_networks "$v" || { ERRMSG="MYNETWORKS ungültig: $ERRMSG"; return 1; } ;;
+    RELAYS)
+      v_relays "$v" || { ERRMSG="RELAYS ungültig: $ERRMSG"; return 1; } ;;
+    TRUSTED_PROXIES)
+      v_proxies "$v" || { ERRMSG="TRUSTED_PROXIES ungültig: $ERRMSG"; return 1; } ;;
     INET_PROTOCOLS)
       [[ $v =~ ^(all|ipv4|ipv6)$ ]] || { ERRMSG="INET_PROTOCOLS muss all, ipv4 oder ipv6 sein"; return 1; } ;;
     TZ)
@@ -375,7 +425,7 @@ v_key() {
       [[ $v =~ ^[A-Za-z0-9._/-]+$ ]] || { ERRMSG="SMTPLB_BRANCH ungültig"; return 1; } ;;
     SMTPLB_CONTAINER)
       [[ -z $v || $v =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { ERRMSG="SMTPLB_CONTAINER ungültig (a-z, 0-9, -, _)"; return 1; } ;;
-    TRUSTED_PROXIES | SMTPLB_IMAGE | GITHUB_TOKEN)
+    SMTPLB_IMAGE | GITHUB_TOKEN)
       [[ $v =~ ^[^[:space:]\#\$\"\'\\]*$ ]] || { ERRMSG="$k darf keine Leerzeichen und keines der Zeichen # \$ \" ' \\ enthalten"; return 1; } ;;
   esac
   return 0
@@ -385,20 +435,29 @@ v_key() {
 # Compose würde $VAR in .env-Werten stillschweigend ersetzen und den Wert verfälschen.
 check_env() {
   local e k d c v
-  for e in "${ENV_KEYS[@]}"; do
+  for e in "${ENV_KEYS[@]}" "${OPTIONAL_KEYS[@]}" "${SEED_KEYS[@]}"; do
     IFS='|' read -r k d c <<<"$e"
     v=${CFG[$k]:-}
     [[ -n $v ]] || continue
     if [[ $v == *'$'* ]]; then
       die ".env: $k enthält ein \$-Zeichen. Compose würde es als Variable auswerten und den Wert verfälschen. Bitte entfernen."
     fi
-    v_key "$k" "$v" || die ".env: $ERRMSG"
-    case $k in
-      MYNETWORKS) v_networks "$v" || die ".env: MYNETWORKS ungültig: $ERRMSG" ;;
-      RELAYS) v_relays "$v" || die ".env: RELAYS ungültig: $ERRMSG" ;;
-    esac
+    v_key "$k" "$v" && continue
+    # Ein Image ab 1.3 startet auch mit ungültigen Startwerten: Es übernimmt, was brauchbar ist, sonst
+    # den Standard (strip_seed_keys meldet die Abweichung). Ältere Images starten damit meist nicht.
+    if is_seed_key "$k"; then
+      if (( ! IMAGE_OLD )); then
+        [[ $k != RELAYS ]] || warn "$ERRMSG. Ungültige Einträge werden übersprungen – Relays im Dashboard unter Einstellungen prüfen."
+        continue
+      fi
+      [[ $k == MAIL_HOSTNAME || $k == ADMIN_USER ]] && continue
+      [[ $k == MESSAGE_SIZE_LIMIT && $v =~ ^[0-9]+$ ]] && continue
+    fi
+    die ".env: $ERRMSG"
   done
 }
+
+is_seed_key() { [[ " ${SEED_NAMES[*]} " == *" $1 "* ]]; }
 
 # ---------------------------------------------------------------- Eingaben
 
@@ -496,9 +555,11 @@ write_compose() {
   {
     cat <<'EOF'
 # Von setup.sh erzeugt und bei jedem install/update/start/restart überschrieben.
-# Nicht von Hand ändern – Einstellungen gehören in .env.
+# Nicht von Hand ändern – Ports, Dashboard-Adresse und Zeitzone gehören in .env, alles andere
+# wird im Dashboard unter Einstellungen gepflegt.
 # Bewusst kein "env_file": Nur die unten aufgeführten Laufzeit-Einstellungen gelangen in den
 # Container (docker inspect, /proc/1/environ). GITHUB_TOKEN und SMTPLB_* bleiben auf dem Host.
+# MAIL_HOSTNAME, MYNETWORKS usw. erscheinen hier nur, solange sie als Startwerte in .env stehen.
 name: ${SMTPLB_CONTAINER:-smtp-relay}
 services:
   smtp-relay:
@@ -511,6 +572,8 @@ services:
     environment:
 EOF
     for k in "${RUNTIME_KEYS[@]}"; do
+      # Startwerte nur, wenn gesetzt: an MESSAGE_SIZE_LIMIT="" scheitert der Start eines alten Images
+      if is_seed_key "$k" && [[ -z ${CFG[$k]:-} ]]; then continue; fi
       d=$(env_default "$k")
       # shellcheck disable=SC2016  # ${...} ist hier Compose-Syntax, keine Shell-Expansion
       printf '      %s: "${%s:-%s}"\n' "$k" "$k" "$d"
@@ -545,19 +608,33 @@ write_env() {
   chmod 600 "$tmp"
   {
     printf '# smtp-relay – Konfiguration (erzeugt von setup.sh %s am %s)\n' "$SETUP_VERSION" "$(date '+%Y-%m-%d %H:%M')"
-    printf '# Wird von setup.sh nie überschrieben; neue Einstellungen werden bei Updates unten angehängt.\n'
-    printf '# Nach Änderungen: ./setup.sh restart\n'
+    printf '# Nur Ports, Dashboard-Adresse und Zeitzone. Hostname, erlaubte Netze, Relays, vertraute Proxys,\n'
+    printf '# Mailgröße und Admin-Benutzer werden im Dashboard unter Einstellungen geändert.\n'
+    printf '# Nach Änderungen: ./setup.sh restart (oder geführt: ./setup.sh reconfigure)\n'
     printf '# Werte ohne Anführungszeichen schreiben; ein $-Zeichen ist nicht erlaubt (Compose würde es auswerten).\n'
     for e in "${ENV_KEYS[@]}"; do
       IFS='|' read -r k d c <<<"$e"
       v=${VALUES[$k]-$d}
       printf '\n# %s\n%s=%s\n' "$c" "$k" "$v"
     done
+    # optionale Schlüssel nur, wenn sie bei der Installation gesetzt wurden
+    for e in "${OPTIONAL_KEYS[@]}"; do
+      IFS='|' read -r k c <<<"$e"
+      v=${VALUES[$k]:-}
+      [[ -z $v ]] || printf '\n# %s\n%s=%s\n' "$c" "$k" "$v"
+    done
+    # Startwerte: nach dem ersten erfolgreichen Start entfernt setup.sh diese Zeilen samt Kommentar
+    for e in "${SEED_KEYS[@]}"; do
+      IFS='|' read -r k c <<<"$e"
+      v=${VALUES[$k]:-}
+      [[ -z $v ]] || printf '\n# Startwert (wird beim ersten Start übernommen und dann hier entfernt): %s\n%s=%s\n' "$c" "$k" "$v"
+    done
   } >"$tmp"
   mv -f "$tmp" "$DIR/.env"
 }
 
-# Fehlende Schlüssel (neue Versionen) an .env anhängen, nichts überschreiben
+# Fehlende Schlüssel (neue Versionen) an .env anhängen, nichts überschreiben.
+# Nur die Schlüssel aus ENV_KEYS; optionale Schlüssel und Startwerte werden nie ergänzt.
 append_missing_env_keys() {
   local e k d c v added=()
   for e in "${ENV_KEYS[@]}"; do
@@ -576,6 +653,138 @@ append_missing_env_keys() {
     v_key "$k" "$v" || { warn "$ERRMSG – verwende Standard '$d'"; v=$d; }
     printf '# %s\n%s=%s\n' "$c" "$k" "$v" >>"$DIR/.env"
     info "Neue Einstellung in .env: $k=$v"
+  done
+}
+
+# Ersetzt .env durch <tmp>; mit sudo bleibt der bisherige Besitzer erhalten
+replace_env() {
+  if [[ $(id -u) == 0 ]]; then chown --reference="$DIR/.env" "$1" 2>/dev/null || true; fi
+  mv -f "$1" "$DIR/.env"
+}
+
+env_has_key() { # env_has_key <Datei> <KEY>
+  grep -qE "^[[:space:]]*(export[[:space:]]+)?$2[[:space:]]*=" "$1" 2>/dev/null
+}
+
+# Sichert .env vor einer Änderung nach .env.bak, einmal je Lauf. Enthält .env.bak noch Startwerte,
+# die in .env schon fehlen, wird sie für den Rückweg auf ein altes Image gebraucht und nicht
+# überschrieben; die Sicherung heißt dann .env.bak.1.
+backup_env() {
+  local k
+  [[ -z $ENV_BACKUP ]] || return 0
+  ENV_BACKUP=.env.bak
+  for k in "${SEED_NAMES[@]}"; do
+    if env_has_key "$DIR/.env.bak" "$k" && ! env_has_key "$DIR/.env" "$k"; then ENV_BACKUP=.env.bak.1; fi
+  done
+  cp -p "$DIR/.env" "$DIR/$ENV_BACKUP" || die "$ENV_BACKUP konnte nicht angelegt werden – .env bleibt unverändert."
+  chmod 600 "$DIR/$ENV_BACKUP"
+}
+
+# Entfernt die genannten Schlüssel aus .env, jeweils mit der Kommentarzeile direkt darüber
+# (falls es eine gibt). Alle anderen Zeilen bleiben; mehrere Leerzeilen in Folge werden zu einer.
+remove_env_keys() { # remove_env_keys <KEY>...
+  local keys=" $* " tmp line prev="" have_prev=0 last_blank=0
+  local re_key='^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*='
+  tmp=$(mktemp "$DIR/.env.XXXXXX")
+  CLEANUP+=("$tmp")
+  chmod 600 "$tmp"
+  _emit() {
+    if [[ -z ${1//[[:space:]]/} ]]; then
+      if (( last_blank )); then return 0; fi
+      last_blank=1
+    else
+      last_blank=0
+    fi
+    printf '%s\n' "$1"
+  }
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ $line =~ $re_key && $keys == *" ${BASH_REMATCH[2]} "* ]]; then
+      if (( have_prev )) && [[ ! $prev =~ ^[[:space:]]*# ]]; then _emit "$prev"; fi
+      have_prev=0
+      continue
+    fi
+    # Hinweise aus der .env von setup.sh bis 1.2, die nicht mehr stimmen
+    case $line in
+      "# Wird von setup.sh nie überschrieben; neue Einstellungen werden bei Updates unten angehängt.")
+        line="# Hostname, erlaubte Netze, Relays, vertraute Proxys, Mailgröße und Admin-Benutzer: im Dashboard unter Einstellungen." ;;
+      "# SMTP-Port ohne Anmeldung (nur für MYNETWORKS)") line="# SMTP-Port ohne Anmeldung (nur für die im Dashboard erlaubten Netze)" ;;
+    esac
+    if (( have_prev )); then _emit "$prev"; fi
+    prev=$line
+    have_prev=1
+  done <"$DIR/.env" >"$tmp"
+  if (( have_prev )); then _emit "$prev" >>"$tmp"; fi
+  replace_env "$tmp"
+}
+
+# Startwerte (Hostname, Netze, Relays …) aus .env entfernen, sobald der Dienst sie in seiner
+# Datenbank hat. Läuft nur nach erfolgreichem Start (compose_up -> wait_healthy) und nur, wenn das
+# laufende Image das kann (Feld settings_in_db in /api/health) – sonst bleiben sie in .env.
+strip_seed_keys() {
+  local k present=() unset_opts=() h list
+  for k in "${SEED_NAMES[@]}"; do
+    [[ -z ${CFG[$k]+x} ]] || present+=("$k")
+  done
+  (( ${#present[@]} )) || return 0
+  list=$(IFS=,; printf '%s' "${present[*]}")
+  list=${list//,/, }
+  h=$(health_json) || h=""
+  if [[ -z $h ]]; then
+    warn "Der Dienst antwortet gerade nicht – $list bleiben in .env (erneut: ./setup.sh restart)."
+    return 0
+  fi
+  if [[ $(json_field settings_in_db "$h") != true || -z $(container_get mail_hostname) ]]; then
+    warn "Das laufende Image ist älter als 1.3 und liest $list aus .env – die Werte bleiben dort."
+    return 0
+  fi
+  if [[ ! -w "$DIR/.env" || ! -w "$DIR" ]]; then
+    warn "Keine Schreibrechte für .env – $list bleiben dort stehen (bitte mit sudo ausführen)."
+    return 0
+  fi
+  report_seed_differences
+  backup_env
+  # setup.sh bis 1.2 schrieb auch nicht gesetzte optionale Schlüssel hinein (GITHUB_TOKEN=, SMTPLB_BRANCH=main)
+  for k in SMTPLB_IMAGE SMTPLB_CONTAINER SMTPLB_BRANCH GITHUB_TOKEN; do
+    [[ -n ${CFG[$k]+x} ]] || continue
+    case "$k=${CFG[$k]}" in
+      "$k=" | "SMTPLB_IMAGE=$DEFAULT_IMAGE" | "SMTPLB_CONTAINER=$DEFAULT_CONTAINER" | SMTPLB_BRANCH=main) unset_opts+=("$k") ;;
+    esac
+  done
+  remove_env_keys "${present[@]}" "${unset_opts[@]+"${unset_opts[@]}"}"
+  load_env
+  write_compose
+  ROLLBACK_NEEDS_ENV=1
+  ok "Diese Einstellungen liegen jetzt in der Datenbank; ändern im Dashboard unter Einstellungen. Aus .env entfernt: $list (vorherige Fassung: $ENV_BACKUP)."
+  (( ${#unset_opts[@]} == 0 )) || info "  Ebenfalls entfernt, weil leer oder gleich dem Standard: ${unset_opts[*]}"
+}
+
+# Vergleichsform einer Einstellung: Reihenfolge, Trennzeichen und Schreibweise einzelner IPs egal
+_seed_norm() { # _seed_norm <KEY> <Wert>
+  local x out=()
+  for x in ${2//,/ }; do
+    x=${x,,}
+    if [[ $x == *:* ]]; then x=${x%/128}; else x=${x%/32}; fi
+    # localhost ist bei den erlaubten Netzen immer dabei und wird nicht gespeichert
+    if [[ $1 == MYNETWORKS && ( $x == 127.0.0.0/8 || $x == 127.0.0.1 || $x == ::1 ) ]]; then continue; fi
+    out+=("$x")
+  done
+  (( ${#out[@]} == 0 )) || printf '%s\n' "${out[@]}" | sort -u
+}
+
+# Die Datenbank hat Vorrang vor .env: sagen, wenn ein Wert aus .env nicht gilt (nachträglich in
+# .env geändert oder ungültig). RELAYS nicht: wirkte schon vor 1.3 nur beim ersten Start.
+report_seed_differences() {
+  local k cur
+  for k in MAIL_HOSTNAME MYNETWORKS TRUSTED_PROXIES MESSAGE_SIZE_LIMIT INET_PROTOCOLS ADMIN_USER; do
+    [[ -n ${CFG[$k]:-} ]] || continue
+    cur=$(container_get "${k,,}")
+    if [[ $k == ADMIN_USER ]]; then
+      [[ $cur != "${CFG[$k]}" ]] || continue
+    elif [[ $(_seed_norm "$k" "$cur") == "$(_seed_norm "$k" "${CFG[$k]}")" ]]; then
+      continue
+    fi
+    warn "$k: in .env stand '${CFG[$k]}', es gilt aber '$cur' aus der Datenbank. Bei Bedarf im Dashboard unter Einstellungen ändern."
   done
 }
 
@@ -661,16 +870,59 @@ wait_healthy() {
 
 # Wird von cmd_update gesetzt, sobald ein altes Image zum Zurückkehren existiert
 ROLLBACK_INFO=()
+ROLLBACK_TAG=""         # Tag des bisherigen Images
+ROLLBACK_PULL=""        # Digest, falls es kein Tag gibt
+ROLLBACK_NEEDS_ENV=0    # 1 = Startwerte in diesem Lauf aus .env entfernt (strip_seed_keys)
 
 print_rollback() {
+  local restore="" self
   (( ${#ROLLBACK_INFO[@]} )) || return 0
-  printf '%s\n' "${ROLLBACK_INFO[@]}" >&2
+  self=$(printf '%q' "$SELF")
+  (( ! ROLLBACK_NEEDS_ENV )) || restore="cp -p $(printf '%q' "$DIR/$ENV_BACKUP") $(printf '%q' "$DIR/.env") && "
+  {
+    printf '%s\n' "${ROLLBACK_INFO[@]}"
+    if [[ -n $ROLLBACK_TAG ]]; then
+      printf 'Zurück zur bisherigen Version:  docker tag %s %s && %s%s restart\n' "$ROLLBACK_TAG" "$IMAGE" "$restore" "$self"
+      printf '(Der nächste ./setup.sh update lädt wieder das neueste Image.)\n'
+    elif [[ -n $ROLLBACK_PULL ]]; then
+      printf 'Zurück zur bisherigen Version:  %sdocker pull %s   (danach in .env SMTPLB_IMAGE auf diesen Digest setzen und ./setup.sh restart)\n' "$restore" "$ROLLBACK_PULL"
+    fi
+    if (( ROLLBACK_NEEDS_ENV )); then
+      printf 'Ältere Images lesen Hostname, Netze usw. aus .env, deshalb gehört %s dazu. Seither im Dashboard geänderte Werte stehen nicht darin.\n' "$ENV_BACKUP"
+    fi
+  } >&2
+}
+
+# Setzt IMAGE_OLD. Ein Image vor 1.3 würde ohne die Startwerte in .env mit Standardwerten starten
+# und Mails aller internen Systeme abweisen – dann lieber den laufenden Container behalten.
+check_image_env() {
+  local k p re
+  IMAGE_OLD=0
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || return 0
+  p=/opt/smtplb/smtplb
+  docker run --rm --network none --entrypoint sh "$IMAGE" -c "[ -f $p/config.py ] && [ ! -f $p/settings.py ]" >/dev/null 2>&1 \
+    || return 0
+  IMAGE_OLD=1
+  for k in "${SEED_NAMES[@]}"; do
+    [[ -z ${CFG[$k]+x} ]] || return 0
+  done
+  err "Das Image $IMAGE ist älter als 1.3 und liest Hostname, erlaubte Netze usw. aus .env; dort stehen sie nicht mehr."
+  if env_has_key "$DIR/.env.bak" MAIL_HOSTNAME; then
+    re=$(IFS='|'; printf '%s' "${SEED_NAMES[*]}")
+    info "  Aus der Sicherung zurückholen:  grep -E '^($re)=' $(printf '%q' "$DIR/.env.bak") >> $(printf '%q' "$DIR/.env")" >&2
+    info "  Danach den Befehl wiederholen. Seither im Dashboard geänderte Werte vorher in .env anpassen." >&2
+  else
+    info "  MAIL_HOSTNAME, MYNETWORKS, TRUSTED_PROXIES und ADMIN_USER in .env eintragen, dann den Befehl wiederholen." >&2
+  fi
+  die "Nichts gestartet – ein laufender Container bleibt unverändert."
 }
 
 compose_up() { # compose_up [weitere Optionen]
+  check_image_env
   check_env
   dc up -d --remove-orphans "$@" || { print_rollback; die "docker compose up ist fehlgeschlagen."; }
   wait_healthy || { print_rollback; die "Der Container ist nicht betriebsbereit. Logs: ./setup.sh logs"; }
+  strip_seed_keys
 }
 
 repo_of() { # Image-Referenz ohne Tag/Digest
@@ -810,23 +1062,31 @@ check_ports() {
 }
 
 print_summary() {
-  local ip port bind relays nets
+  local ip port bind relays nets host user
   ip=$(server_ip)
   port=$(cfg HTTP_PORT 8443)
   bind=$(cfg HTTP_BIND 0.0.0.0)
-  relays=$(cfg RELAYS "")
+  host=$(service_value mail_hostname MAIL_HOSTNAME)
+  user=$(service_value admin_user ADMIN_USER admin)
+  nets=$(service_value mynetworks MYNETWORKS)
+  relays=$(service_value relays RELAYS)
   head1 "Installation abgeschlossen."
   case $bind in
-    0.0.0.0 | "::" | "[::]" | "") info "  Dashboard:   http://${ip}:${port}/   (Benutzer: $(cfg ADMIN_USER admin))" ;;
-    *) info "  Dashboard:   http://${bind}:${port}/   (Benutzer: $(cfg ADMIN_USER admin), nur auf dieser Adresse erreichbar)" ;;
+    0.0.0.0 | "::" | "[::]" | "") info "  Dashboard:   http://${ip}:${port}/   (Benutzer: ${user:-?})" ;;
+    *) info "  Dashboard:   http://${bind}:${port}/   (Benutzer: ${user:-?}, nur auf dieser Adresse erreichbar)" ;;
   esac
-  nets=$(cfg MYNETWORKS "")
-  info "  SMTP:        Port $(cfg SMTP_PORT 25) – ohne Anmeldung für: 127.0.0.1, ::1${nets:+, ${nets//,/, }}"
+  info "  Hostname:    ${host:-?}"
+  info "  SMTP:        Port $(cfg SMTP_PORT 25) – ohne Anmeldung für: 127.0.0.1, ::1${nets:+, $nets}"
   info "  Submission:  Port $(cfg SUBMISSION_PORT 587) – STARTTLS + Anmeldung (Benutzer im Dashboard anlegen)"
-  info "  Daten:       $DIR/data   Konfiguration: $DIR/.env"
+  if (( IMAGE_OLD )); then
+    info "  Daten:       $DIR/data   Konfiguration: $DIR/.env (dieses ältere Image liest auch Hostname und Netze dort)"
+  else
+    info "  Daten:       $DIR/data   Konfiguration: $DIR/.env (nur Ports, Dashboard-Adresse, Zeitzone)"
+    info "  Hostname, erlaubte Netze und Relays stehen in der Datenbank; ändern im Dashboard unter Einstellungen."
+  fi
   head1 "Wichtig:"
   if [[ -n $relays ]]; then
-    info "  1. Alle Relays (${relays//,/, }) müssen die IP dieses Servers ($ip) whitelisten."
+    info "  1. Alle Relays (${relays}) müssen die IP dieses Servers ($ip) whitelisten."
   else
     info "  1. Noch keine Relays: im Dashboard unter Einstellungen anlegen. Bis dahin werden Mails"
     info "     angenommen und zurückgestellt. Die Relays müssen die IP dieses Servers ($ip) whitelisten."
@@ -834,11 +1094,12 @@ print_summary() {
   case $bind in
     0.0.0.0 | "::" | "[::]" | "")
       info "  2. Port $port ist unverschlüsseltes HTTP und gehört hinter den Reverse-Proxy (Caddy)."
-      info "     Per Firewall nur für die Proxy-IP freigeben und TRUSTED_PROXIES in .env auf diese IP setzen."
-      info "     Nur lokal erreichbar machen: HTTP_BIND=127.0.0.1 in .env, dann ./setup.sh restart" ;;
+      info "     Per Firewall nur für die Proxy-IP freigeben und die Proxy-IP im Dashboard unter"
+      info "     Einstellungen > Server > Vertraute Proxys eintragen."
+      info "     Nur lokal erreichbar machen: ./setup.sh reconfigure (Dashboard hört auf 127.0.0.1)" ;;
     *)
       info "  2. Das Dashboard (unverschlüsseltes HTTP) hört nur auf $bind. Für andere Adressen:"
-      info "     HTTP_BIND in .env ändern, dann ./setup.sh restart" ;;
+      info "     ./setup.sh reconfigure (oder HTTP_BIND in .env ändern, dann ./setup.sh restart)" ;;
   esac
   info "  3. Updates: ./setup.sh update    Sicherung: ./setup.sh backup    Hilfe: ./setup.sh help"
 }
@@ -848,12 +1109,16 @@ cmd_install() {
   take_password_env
   check_docker
   require_writable
+  # vor load_env: das exportiert SMTPLB_IMAGE/SMTPLB_CONTAINER auch, wenn nur der Standard gilt
+  for k in SMTPLB_IMAGE SMTPLB_CONTAINER; do VALUES[$k]=${!k:-}; done
   load_env
   if is_installed; then
     fresh=0
     head1 "Bestehende Installation in $DIR gefunden – .env bleibt unverändert."
-    for k in MAIL_HOSTNAME RELAYS MYNETWORKS; do
-      [[ -n ${!k:-} ]] && warn "$k aus der Umgebung wird ignoriert – Änderungen bitte in .env vornehmen."
+    for k in "${SEED_NAMES[@]}"; do
+      if [[ -n ${!k:-} && ${!k} != "${CFG[$k]:-}" ]]; then
+        warn "$k aus der Umgebung wird ignoriert – bei einer bestehenden Installation im Dashboard unter Einstellungen ändern."
+      fi
     done
     append_missing_env_keys
     load_env
@@ -868,9 +1133,21 @@ cmd_install() {
       v_key "$k" "$v" || die "$ERRMSG"
       VALUES[$k]=$NORMALIZED
     done
+    # Optionale Schlüssel (Branch, Token) und nicht abgefragte Startwerte (vertraute
+    # Proxys, Mailgröße …) nur, wenn sie in der Umgebung gesetzt sind; sonst gilt der Standard
+    for k in SMTPLB_BRANCH GITHUB_TOKEN TRUSTED_PROXIES MESSAGE_SIZE_LIMIT INET_PROTOCOLS ADMIN_USER; do
+      v=${!k:-}
+      [[ -n $v ]] || continue
+      v_key "$k" "$v" || die "$ERRMSG"
+      VALUES[$k]=$NORMALIZED
+    done
     check_ports
     local def_host
     def_host=$(hostname -f 2>/dev/null || uname -n)
+    if is_tty; then
+      info "Hostname, Relays und erlaubte Netze werden beim ersten Start in die Datenbank übernommen"
+      info "und danach im Dashboard unter Einstellungen geändert."
+    fi
     ask MAIL_HOSTNAME "Hostname (FQDN) dieses Loadbalancers" "${def_host,,}" v_hostname 0
     if is_tty && [[ -z ${RELAYS+x} ]]; then
       info "Relays (optional): kommagetrennt, Format host[:port][=öffentliche_IP], z. B. mx1.example.com,mx2.example.com:2525"
@@ -878,7 +1155,8 @@ cmd_install() {
     fi
     ask RELAYS "Relays" "" v_relays 1
     if is_tty && [[ -z ${MYNETWORKS+x} ]]; then
-      info "Netze, die über Port ${VALUES[SMTP_PORT]} ohne Anmeldung senden dürfen (CIDR, kommagetrennt; leer = nur mit Anmeldung)"
+      info "Netze, die über Port ${VALUES[SMTP_PORT]} ohne Anmeldung senden dürfen (CIDR, kommagetrennt;"
+      info "leer = nur localhost, alle anderen brauchen einen SMTP-Benutzer auf Port ${VALUES[SUBMISSION_PORT]})"
     fi
     ask MYNETWORKS "Erlaubte Netze" "" v_networks 1
     if is_tty && [[ -z ${HTTP_BIND+x} ]]; then
@@ -888,7 +1166,7 @@ cmd_install() {
     ask HTTP_BIND "Dashboard hört auf" "0.0.0.0" v_bind 0
     read_password
     write_env
-    ok ".env angelegt (nur für den Besitzer lesbar)."
+    ok ".env angelegt (nur für den Besitzer lesbar; Startwerte werden nach dem ersten Start daraus entfernt)."
     load_env
   fi
 
@@ -982,6 +1260,8 @@ hold_previous() { # hold_previous <alte Image-ID>
 prepare_rollback() { # prepare_rollback <alte Image-ID> <alte Version>
   local old_id=$1 old_ver=$2 cur_id prev_ref
   ROLLBACK_INFO=()
+  ROLLBACK_TAG=""
+  ROLLBACK_PULL=""
   cur_id=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
   if [[ -z $old_id || $old_id == "$cur_id" ]]; then
     [[ -z $HOLD_REF ]] || docker image rm "$HOLD_REF" >/dev/null 2>&1 || true
@@ -991,14 +1271,11 @@ prepare_rollback() { # prepare_rollback <alte Image-ID> <alte Version>
   prev_ref="$(repo_of "$IMAGE"):previous"
   if [[ -n $HOLD_REF && $prev_ref != "$IMAGE" ]] && docker tag "$HOLD_REF" "$prev_ref" 2>/dev/null; then
     docker image rm "$HOLD_REF" >/dev/null 2>&1 || true
-    ROLLBACK_INFO+=("Zurück zur bisherigen Version:  docker tag $prev_ref $IMAGE && $(printf '%q' "$SELF") restart"
-      "(Der nächste ./setup.sh update lädt wieder das neueste Image.)")
+    ROLLBACK_TAG=$prev_ref
     return 0
   fi
   [[ -z $HOLD_REF ]] || docker image rm "$HOLD_REF" >/dev/null 2>&1 || true
-  if [[ -n $OLD_DIGEST ]]; then
-    ROLLBACK_INFO+=("Zurück zur bisherigen Version:  docker pull ${OLD_DIGEST%% *}   (danach in .env SMTPLB_IMAGE auf diesen Digest setzen und ./setup.sh restart)")
-  fi
+  ROLLBACK_PULL=${OLD_DIGEST%% *}
 }
 
 cmd_self_update() {
@@ -1021,10 +1298,11 @@ cmd_passwd() {
   require_running
   read_password
   set_admin_password
+  info "Benutzername für das Dashboard: $(service_value admin_user ADMIN_USER admin)"
 }
 
 cmd_status() { # Rückgabe 1, wenn der Dienst nicht läuft oder nicht antwortet (für Monitoring)
-  local h ver queue img rc=0
+  local h ver queue img user k left=() rc=0
   require_installed
   check_docker
   load_env
@@ -1048,12 +1326,26 @@ cmd_status() { # Rückgabe 1, wenn der Dienst nicht läuft oder nicht antwortet 
     rc=1
   fi
   if container_running; then
+    info "Hostname:   $(service_value mail_hostname MAIL_HOSTNAME '?')"
+    info "Dashboard-Benutzer: $(service_value admin_user ADMIN_USER admin)  (Passwort vergessen: ./setup.sh passwd)"
     queue=$(dc exec -T "$SERVICE" sh -c 'postqueue -p 2>/dev/null | tail -n 1' 2>/dev/null | tr -d '\r' || true)
     case $queue in
       *"is empty"*) info "Warteschlange: leer" ;;
       "") info "Warteschlange: unbekannt (siehe Dashboard)" ;;
       *) info "Warteschlange: ${queue#-- }  (Details im Dashboard)" ;;
     esac
+  fi
+  for k in "${SEED_NAMES[@]}"; do
+    [[ -z ${CFG[$k]+x} ]] || left+=("$k")
+  done
+  if (( ${#left[@]} )); then
+    if [[ $(json_field settings_in_db "${h:-}") == true ]]; then
+      info "Hinweis: .env enthält noch ${left[*]}. Es gelten die Werte im Dashboard;"
+      info "  ./setup.sh restart räumt .env auf."
+    else
+      info "Hinweis: ${left[*]} stehen noch in .env. Der Dienst übernimmt sie beim ersten Start"
+      info "  mit einem Image ab 1.3 in die Datenbank, danach entfernt setup.sh sie dort."
+    fi
   fi
   return "$rc"
 }
@@ -1069,6 +1361,7 @@ cmd_logs() {
   check_docker
   load_env
   info "(Mail-Log zusätzlich in $DIR/data/log/mail.log)"
+  trap - INT  # logs -f wird normal mit Strg-C beendet
   dc logs --tail 200 "${follow[@]+"${follow[@]}"}" "$SERVICE"
 }
 
@@ -1110,23 +1403,18 @@ set_env_key() {
     fi
   done <"$DIR/.env" >"$tmp"
   (( found )) || printf '%s=%s\n' "$key" "$val" >>"$tmp"
-  mv -f "$tmp" "$DIR/.env"
+  replace_env "$tmp"
 }
 
 # Fragt einen Wert neu ab, vorbelegt mit dem aktuellen Wert aus .env (im Terminal editierbar).
 # Eine gleichnamige Umgebungsvariable gewinnt; ohne Terminal bleibt der Wert unverändert.
-v_any() { # Prüfung passend zum Schlüssel
-  case $1 in
-    MAIL_HOSTNAME) v_hostname "$2" ;;
-    MYNETWORKS) v_networks "$2" ;;
-    *) v_key "$1" "$2" ;;
-  esac
-}
+v_any() { v_key "$1" "$2"; } # Prüfung passend zum Schlüssel
 
 reask() { # reask <KEY> <Frage> <leer erlaubt 0|1>
   local var=$1 question=$2 allow_empty=$3 cur val
   cur=$(cfg "$var" "$(env_default "$var")")
-  if [[ -n ${!var+x} ]]; then
+  # TZ ist oft allgemein exportiert: im Terminal trotzdem fragen
+  if [[ -n ${!var+x} ]] && ! { [[ $var == TZ ]] && is_tty; }; then
     val=${!var}
     if [[ -z $val ]]; then
       [[ $allow_empty == 1 ]] || die "$var darf nicht leer sein."
@@ -1153,8 +1441,8 @@ reask() { # reask <KEY> <Frage> <leer erlaubt 0|1>
 }
 
 cmd_reconfigure() {
-  local k changed=() want_pw=0
-  local -a keys=(MAIL_HOSTNAME MYNETWORKS HTTP_BIND TRUSTED_PROXIES)
+  local k p changed=() busy=() own=" " want_pw=0
+  local -a keys=(HTTP_BIND HTTP_PORT SMTP_PORT SUBMISSION_PORT DNS_PORT TZ)
   take_password_env
   require_installed
   require_writable
@@ -1162,17 +1450,18 @@ cmd_reconfigure() {
   load_env
   [[ -w "$DIR/.env" ]] || die "Keine Schreibrechte für .env – bitte mit sudo ausführen."
   head1 "Konfiguration von smtp-relay in $DIR ändern"
+  info "Hier: Dashboard-Adresse, Ports und Zeitzone (.env). Hostname, erlaubte Netze, vertraute Proxys,"
+  info "Mailgröße, IP-Protokolle, Admin-Benutzername und Relays stehen im Dashboard unter Einstellungen."
   if is_tty; then
     info "Die aktuellen Werte sind vorbelegt: Enter übernimmt, sonst die Zeile ändern."
   fi
-  reask MAIL_HOSTNAME "Hostname (FQDN) dieses Loadbalancers" 0
-  info "Relays werden im Dashboard unter Einstellungen verwaltet (RELAYS in .env wirkt nur beim ersten Start)."
-  is_tty && info "Netze, die über Port $(cfg SMTP_PORT 25) ohne Anmeldung senden dürfen (CIDR, kommagetrennt; leer = nur mit Anmeldung)"
-  reask MYNETWORKS "Erlaubte Netze" 1
   is_tty && info "Dashboard-Adresse: 0.0.0.0 = von außen erreichbar, 127.0.0.1 = nur lokal"
   reask HTTP_BIND "Dashboard hört auf" 0
-  is_tty && info "Reverse-Proxys, deren X-Forwarded-For vertraut wird (IPs/Netze, kommagetrennt)"
-  reask TRUSTED_PROXIES "Vertraute Proxys" 1
+  reask HTTP_PORT "Dashboard-Port (HTTP)" 0
+  reask SMTP_PORT "SMTP-Port ohne Anmeldung (erlaubte Netze)" 0
+  reask SUBMISSION_PORT "Submission-Port (STARTTLS + Anmeldung)" 0
+  reask DNS_PORT "Port des internen DNS-Resolvers (nur 127.0.0.1)" 0
+  reask TZ "Zeitzone (z. B. Europe/Berlin)" 0
   if [[ -n $PW_ENV ]]; then
     want_pw=1
   elif is_tty && confirm "Admin-Passwort für das Dashboard neu setzen?"; then
@@ -1187,16 +1476,45 @@ cmd_reconfigure() {
     return 0
   fi
   if (( ${#changed[@]} )); then
+    # Die vier Ports müssen verschieden sein; neue Ports dürfen nicht schon belegt sein
+    for k in HTTP_PORT SMTP_PORT SUBMISSION_PORT DNS_PORT; do
+      for p in HTTP_PORT SMTP_PORT SUBMISSION_PORT DNS_PORT; do
+        [[ $k == "$p" || $((10#${VALUES[$k]})) != $((10#${VALUES[$p]})) ]] \
+          || die "$k und $p haben denselben Port (${VALUES[$k]})."
+      done
+    done
+    # (Ports, die der eigene Container gerade benutzt, werden beim Neustart frei)
+    if container_running; then
+      for k in HTTP_PORT SMTP_PORT SUBMISSION_PORT DNS_PORT; do own+="$((10#$(cfg "$k" "$(env_default "$k")"))) "; done
+    fi
+    for k in "${changed[@]}"; do
+      [[ $k == *_PORT ]] || continue
+      [[ $own != *" $((10#${VALUES[$k]})) "* ]] || continue
+      if port_in_use "${VALUES[$k]}" "$([[ $k == DNS_PORT ]] && echo udp)"; then
+        warn "Port ${VALUES[$k]} ($k) ist auf diesem Server bereits belegt."
+        busy+=("${VALUES[$k]}")
+      fi
+    done
     head1 "Änderungen:"
     for k in "${changed[@]}"; do
       info "  $k: '$(cfg "$k" "$(env_default "$k")")' -> '${VALUES[$k]}'"
     done
+    if (( ${#busy[@]} )); then
+      info "  Prüfen mit: sudo ss -ltunp | grep -E ':($(IFS='|'; echo "${busy[*]}"))\\b'"
+      if is_tty; then
+        confirm "Port belegt – trotzdem fortfahren? (der Container startet nur, wenn die Ports frei sind)" \
+          || die "Abgebrochen – nichts geändert."
+      else
+        warn "Fahre trotzdem fort – der Container startet nur, wenn die Ports frei sind."
+      fi
+    fi
     if is_tty; then
       confirm "Übernehmen und Container neu starten?" || die "Abgebrochen – nichts geändert."
     fi
-    cp -p "$DIR/.env" "$DIR/.env.bak"
+    check_image_env
+    backup_env
     for k in "${changed[@]}"; do set_env_key "$k" "${VALUES[$k]}"; done
-    ok ".env aktualisiert (vorherige Fassung: .env.bak)."
+    ok ".env aktualisiert (vorherige Fassung: $ENV_BACKUP)."
     load_env
     check_env
     write_compose
@@ -1343,7 +1661,7 @@ cmd_uninstall() {
     [[ "$(repo_of "$IMAGE"):$a" == "$IMAGE" ]] || docker image rm "$(repo_of "$IMAGE"):$a" >/dev/null 2>&1 || true
   done
   if (( purge )); then
-    rm -rf "$DIR/backups" "$DIR/.env" "$DIR/.env.bak" "$DIR/docker-compose.yml" "$DIR/.setup.sh.bak"
+    rm -rf "$DIR/backups" "$DIR/.env" "$DIR/.env.bak" "$DIR/.env.bak.1" "$DIR/docker-compose.yml" "$DIR/.setup.sh.bak"
     [[ ! -e "$DIR/data" ]] || warn "data/ konnte nicht vollständig gelöscht werden: sudo rm -rf '$DIR/data'"
     ok "smtp-relay vollständig entfernt (setup.sh bleibt für eine Neuinstallation)."
   else
@@ -1371,6 +1689,8 @@ main() {
   [[ -n $DIR && $DIR != / ]] || die "setup.sh gehört in ein eigenes Verzeichnis, nicht nach /."
   cd "$DIR"
   trap cleanup EXIT
+  # Ohne eigenen Handler läuft das Skript nach Strg-C weiter, wenn gerade docker oder curl das Signal abfängt
+  trap 'printf "\n" >&2; err "Abgebrochen."; exit 130' INT TERM
   umask 022
 
   local cmd=${1:-}

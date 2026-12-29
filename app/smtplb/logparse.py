@@ -1,4 +1,4 @@
-"""Postfix-Log auswerten: Zustellungen pro Relay, Absender-/Empfängerdomain, Client."""
+"""Postfix-Log auswerten: Zustellungen pro Relay, Absender-/Empfängerdomain, Client, Ablehnungen."""
 import logging
 import os
 import re
@@ -8,7 +8,7 @@ log = logging.getLogger("smtplb.log")
 
 LINE_RE = re.compile(
     r"^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d+) (?P<time>\d\d:\d\d:\d\d)|(?P<iso>\d{4}-\d\d-\d\dT\S+))"
-    r" \S+ postfix(?:/[\w-]+)*/(?P<prog>[\w-]+)\[\d+\]: (?P<msg>.*)$")
+    r" \S+ (?P<svc>postfix(?:/[\w-]+)*)/(?P<prog>[\w-]+)\[\d+\]: (?P<msg>.*)$")
 QID = r"(?P<qid>[0-9A-Za-z]{6,})"
 CLIENT_RE = re.compile(rf"^{QID}: client=(?P<host>[^\[]*)\[(?P<ip>[^\]]+)\]"
                        r"(?:.*?sasl_username=(?P<sasl>[^,\s]+))?")
@@ -18,15 +18,51 @@ TO_RE = re.compile(rf"^{QID}: to=<(?P<to>[^>]*)>,(?: orig_to=<[^>]*>,)? relay=(?
                    r".*? delay=(?P<delay>[\d.]+),.*? dsn=(?P<dsn>[\d.]+), status=(?P<status>\w+)"
                    r"(?: \((?P<detail>.*)\))?$")
 REMOVED_RE = re.compile(rf"^{QID}: removed$")
-REJECT_RE = re.compile(r"^NOQUEUE: reject: \w+ from (?P<host>[^\[]*)\[(?P<ip>[^\]]+)\]: "
-                       r"(?P<code>\d{3}) (?P<dsn>[\d.]+) (?P<detail>.*?);"
-                       r"(?: from=<(?P<from>[^>]*)>)?(?: to=<(?P<to>[^>]*)>)?")
+REJECT_RE = re.compile(r"^(?:NOQUEUE|[0-9A-Za-z]{6,}): reject: \w+ from (?P<host>[^\[]*)\[(?P<ip>[^\]]+)\]: "
+                       r"(?P<code>\d{3}) (?P<dsn>[\d.]+) (?P<rest>.*)$")
+# Rest einer reject-Zeile. Absender und Empfänger wählt der Client; in Anführungszeichen dürfen sie
+# auch < > und ganze Felder ("x>; from=<…") enthalten. Deshalb muss die Zeile vollständig und ohne
+# weitere spitze Klammern passen, sonst gilt nur der von Postfix stammende Text (REJECT_TEXT_RE).
+REJECT_REST_RE = re.compile(r"^(?P<subject><[^<>]*>: )?(?P<text>[^<>]*?);(?: from=<(?P<from>[^<>]*)>)?"
+                            r"(?: to=<(?P<to>[^<>]*)>)?(?: proto=\S+)?(?: helo=<[^<>]*>)?$")
+REJECT_TEXT_RE = re.compile(r"(?P<text>Client host rejected: Access denied|"
+                            r"(?:Sender|Recipient) address rejected: (?:invalid address|Access denied)|"
+                            r"Message size exceeds fixed limit); (?:from|to|proto)=")
+DOMAIN_RE = re.compile(r"[\w.-]{1,255}|\[[0-9A-Fa-f:.IPv]{1,60}\]")
 RELAY_RE = re.compile(r"^(?P<host>[^\[]+)\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$")
+# Ablehnungen ohne NOQUEUE-Zeile (Formate aus Postfix 3.7.11, im Container geprüft)
+AUTH_FAIL_RE = re.compile(r"^warning: (?P<host>[^\[\s]*)\[(?P<ip>[^\]]+)\]: SASL (?P<mech>[\w-]+) "
+                          r"authentication failed: (?P<why>.*?)(?:, sasl_username=(?P<user>.*))?$")
+LIMIT_RE = re.compile(r"^warning: Connection (?P<kind>rate|concurrency) limit exceeded: (?P<n>\d+) "
+                      r"from (?P<host>[^\[\s]*)\[(?P<ip>[^\]]+)\] for service \S+$")
+SYNTAX_RE = re.compile(r"^warning: Illegal address syntax from (?P<host>[^\[\s]*)\[(?P<ip>[^\]]+)\] "
+                       r"in (?P<cmd>MAIL|RCPT) command: ")
+TOO_BIG_RE = re.compile(rf"^warning: {QID}: (?:queue file size limit exceeded|"      # DATA
+                        r"BDAT request from [^\[\s]*\[(?P<ip>[^\]]+)\] exceeds message size limit)$")
+DISCONNECT_RE = re.compile(r"^disconnect from (?P<host>[^\[\s]*)\[(?P<ip>[^\]]+)\](?P<stats>( \w+=\d+(/\d+)?)*)$")
+# Befehle, die Postfix vor STARTTLS mit "530 5.7.0 Must issue a STARTTLS command first" abweist
+# (das loggt Postfix nicht als reject; sichtbar ist es nur in der Statistik der disconnect-Zeile)
+POST_TLS_CMDS = ("mail", "rcpt", "data", "bdat", "auth", "vrfy", "etrn", "expn")
+CMD_STAT_RE = re.compile(r" (?P<cmd>\w+)=(?P<ok>\d+)/(?P<total>\d+)")
+
 MONTHS = {m: i + 1 for i, m in enumerate(
     "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split())}
 STATUS_MAP = {"sent": "sent", "deferred": "deferred", "bounced": "bounced", "expired": "bounced"}
 REJECTED = "(abgelehnt)"       # Statistik-Schlüssel für Ablehnungen (Domains wählt der Client)
-REJECT_ROWS_PER_HOUR = 20      # Detailzeilen je Client-IP und Stunde
+REJECT_ROWS_PER_HOUR = 20      # Detailzeilen je Client-IP und Stunde (gezählt wird alles, agg_reject)
+# Verschiedene Client-IPs je Stunde; darüber wird unter OTHER_CLIENTS gezählt (ein IPv6-/64 oder ein
+# Botnetz könnte die Tabellen sonst unbegrenzt wachsen lassen)
+REJECT_CLIENTS_PER_HOUR = 1000
+OTHER_CLIENTS = "(weitere)"
+UNKNOWN_CLIENT = "(unbekannt)"
+CLIENT_BUCKETS = (OTHER_CLIENTS, UNKNOWN_CLIENT)    # stehen in der Spalte client, wo keine IP bekannt ist
+# Gründe einer Ablehnung (feste Codes; die Oberfläche übersetzt sie)
+REASONS = ("not_whitelisted", "auth_failed", "auth_required", "tls_required", "too_large",
+           "invalid_address", "rate_limited", "other")
+SERVICES = ("smtp", "submission")   # Port 25 bzw. 587 (Syslog-Name postfix/smtpd bzw. postfix/submission/smtpd)
+# für alte Zeilen ohne Dienst: diese Gründe kommen nur auf einem Port vor
+REASON_SERVICE = {"not_whitelisted": "smtp", "auth_required": "submission", "auth_failed": "submission",
+                  "tls_required": "submission"}
 # Adressen in SMTP-Antworten: nur die Domain bleibt (die Datenbank enthält keine Postfächer)
 _ANGLE_ADDR = re.compile(r"<(?:\"[^\"]*\"|[^<>\s\"]*)@([^<>@\s]+)>")
 _BARE_ADDR = re.compile(r"(?:\"[^\"]*\"|[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+)@(\[[^\]\s]*\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)")
@@ -39,11 +75,61 @@ def mask_addresses(text: str) -> str:
     return _BARE_ADDR.sub(r"…@\1", _ANGLE_ADDR.sub(r"…@\1", text))
 
 
+def classify(text: str, service: str = "") -> str:
+    """SMTP-Antwort bzw. Logtext einer Ablehnung -> Grund (REASONS). service: "smtp",
+    "submission" oder "" (alte Zeilen)."""
+    t = (text or "").lower()
+    if "client host rejected: access denied" in t:
+        return "not_whitelisted"
+    if "relay access denied" in t or "recipient address rejected: access denied" in t:
+        # Port 25 weist Clients außerhalb von mynetworks schon als "Client host rejected" ab;
+        # auf Port 587 heißt "Access denied" beim Empfänger: nicht angemeldet
+        return "not_whitelisted" if service == "smtp" else "auth_required"
+    if "authentication required" in t or "not logged in" in t:
+        return "auth_required"
+    if "authentication failed" in t:
+        return "auth_failed"
+    if "must issue a starttls command" in t or "encryption required" in t:
+        return "tls_required"
+    if "5.3.4" in t or "size exceeds" in t or "file too big" in t or "size limit exceeded" in t:
+        return "too_large"
+    if "invalid address" in t or "address syntax" in t:
+        return "invalid_address"
+    if "limit exceeded" in t or "too many connections" in t:
+        return "rate_limited"
+    return "other"
+
+
+def _login(user) -> str:
+    """Versuchter Login-Name aus der Postfix-Zeile: nur druckbare Zeichen, höchstens 64."""
+    if not user or user == "(unavailable)":    # Postfix kennt den Namen nicht (z. B. Unsinn statt Base64)
+        return ""
+    u = "".join(c for c in user.strip() if c.isprintable() and not c.isspace())
+    return u[:64]
+
+
 def domain_of(addr: str) -> str:
     if not addr:
         return "(bounce)"
     d = addr.rpartition("@")[2].lower().strip(".")
     return d[:255] or "(unbekannt)"
+
+
+def _reject_domain(addr: str) -> str:
+    """Wie domain_of, für Ablehnungen (ungeprüfte Adresse): ohne gültige Domain nie Teile des Postfachs."""
+    d = domain_of(addr)
+    return d if d == "(bounce)" or "@" in addr and DOMAIN_RE.fullmatch(d) else "(unbekannt)"
+
+
+def _subject(subject, ip) -> str:
+    """'<adresse>: ' am Anfang der Antwort ohne Postfach; der Client selbst ('<host[ip]>: ') bleibt."""
+    if not subject:
+        return ""
+    s = subject[1:-3]
+    if re.fullmatch(r"[\w.-]*" + re.escape(f"[{ip}]"), s):
+        return subject
+    d = _reject_domain(s)
+    return "…: " if d == "(unbekannt)" else f"…@{d}: "
 
 
 def parse_ts(m, now=None) -> int:
@@ -73,13 +159,7 @@ def parse_line(line: str, now=None) -> dict | None:
         c = CLIENT_RE.match(msg)
         if c:
             return {"type": "client", "qid": c["qid"], "client": c["ip"], "sasl_user": c["sasl"] or ""}
-        r = REJECT_RE.match(msg)
-        if r:
-            return {"type": "reject", "ts": parse_ts(m, now), "client": r["ip"], "dsn": r["dsn"],
-                    "sender_domain": domain_of(r["from"]) if r["from"] is not None else "(unbekannt)",
-                    "rcpt_domain": domain_of(r["to"]) if r["to"] else "(unbekannt)",
-                    "detail": mask_addresses(f"{r['code']} {r['detail']}")[:300]}
-        return None
+        return _smtpd_reject(m, msg, now)
     if prog == "qmgr":
         f = FROM_RE.match(msg)
         if f:
@@ -105,6 +185,59 @@ def parse_line(line: str, now=None) -> dict | None:
         if rm:
             ev.update(relay_host=rm["host"].lower(), relay_ip=rm["ip"], relay_port=int(rm["port"]))
         return ev
+    return None
+
+
+def _reject_ev(m, now, service, reason, client, dsn, detail, sender="", rcpt="", login=""):
+    return {"type": "reject", "ts": parse_ts(m, now), "client": client, "dsn": dsn,
+            "sender_domain": sender, "rcpt_domain": rcpt, "detail": mask_addresses(detail)[:300],
+            "reason": reason, "service": service, "sasl_user": login}
+
+
+def _smtpd_reject(m, msg, now) -> dict | None:
+    """Ablehnungen von smtpd (Port 25: postfix/smtpd, Port 587: postfix/submission/smtpd)."""
+    service = "submission" if m["svc"].endswith("/submission") else "smtp"
+    r = REJECT_RE.match(msg)
+    if r:
+        f = REJECT_REST_RE.match(r["rest"])
+        if f:
+            return _reject_ev(m, now, service, classify(f"{r['code']} {f['text']}", service), r["ip"], r["dsn"],
+                              f"{r['code']} {_subject(f['subject'], r['ip'])}{f['text']}",
+                              _reject_domain(f["from"]) if f["from"] is not None else "(unbekannt)",
+                              _reject_domain(f["to"]) if f["to"] else "(unbekannt)")
+        # Adresse mit < oder >: nichts davon übernehmen (Felder nicht sicher trennbar, Postfach unmaskiert)
+        t = REJECT_TEXT_RE.search(r["rest"])
+        text = f"{r['code']} {t['text'] if t else '(Antworttext nicht auswertbar)'}"
+        return _reject_ev(m, now, service, classify(text, service), r["ip"], r["dsn"], text,
+                          "(unbekannt)", "(unbekannt)")
+    if not msg.startswith(("warning: ", "disconnect from ")):
+        return None
+    a = AUTH_FAIL_RE.match(msg)
+    if a:   # falsches Passwort oder unbekannter Benutzer (kein reject-Eintrag, nur diese Warnung)
+        return _reject_ev(m, now, service, "auth_failed", a["ip"], "5.7.8",
+                          f"535 5.7.8 SASL {a['mech']} authentication failed: {a['why']}",
+                          login=_login(a["user"]))
+    lim = LIMIT_RE.match(msg)
+    if lim:
+        return _reject_ev(m, now, service, "rate_limited", lim["ip"], "4.7.0",
+                          f"421 4.7.0 Connection {lim['kind']} limit exceeded: {lim['n']}")
+    syn = SYNTAX_RE.match(msg)
+    if syn:   # die Adresse selbst wird nicht gespeichert
+        text = ("501 5.1.7 Bad sender address syntax" if syn["cmd"] == "MAIL"
+                else "501 5.1.3 Bad recipient address syntax")
+        return _reject_ev(m, now, service, "invalid_address", syn["ip"], text.split()[1], text)
+    big = TOO_BIG_RE.match(msg)
+    if big:   # zu groß erst nach DATA/BDAT: Login steht in der client=-Zeile derselben Queue-ID
+        return {"type": "too_big", "ts": parse_ts(m, now), "qid": big["qid"], "service": service,
+                "client": big["ip"] or ""}
+    d = DISCONNECT_RE.match(msg) if service == "submission" else None
+    if d and " starttls=" not in d["stats"]:
+        failed = [x["cmd"] for x in CMD_STAT_RE.finditer(d["stats"])
+                  if x["cmd"] in POST_TLS_CMDS and int(x["ok"]) < int(x["total"])]
+        if failed:
+            return _reject_ev(m, now, service, "tls_required", d["ip"], "5.7.0",
+                              "530 5.7.0 Must issue a STARTTLS command first (Verbindung:"
+                              f"{d['stats']})")
     return None
 
 
@@ -160,6 +293,40 @@ class Ingest:
             (ts, qid, sender, rcpt, rid, status, dsn, delay, size, client, sasl, detail))
         self._count(ts, rid, sender, rcpt, status, counted, client, sasl)
 
+    def _tried_login(self, name) -> str:
+        """Versuchter Login: angelegte SMTP-Benutzer im Klartext. Ein unbekannter Name in Form einer
+        Adresse kann das Postfach irgendeines Dritten sein (Rateversuche): nur die Domain."""
+        if "@" not in name or self.db.one("SELECT 1 FROM smtp_users WHERE username=?", (name.lower(),)):
+            return name
+        d = _reject_domain(name)
+        return "…" if d == "(unbekannt)" else f"…@{d}"
+
+    def _reject(self, ev):
+        hour = ev["ts"] - ev["ts"] % 3600
+        client = ev["client"]
+        if client in ("", "unknown"):       # Postfix: "unknown[unknown]", wenn die Verbindung schon weg war
+            client = UNKNOWN_CLIENT
+        if not self.db.one("SELECT 1 FROM agg_client WHERE hour=? AND client=? AND sasl_user='' "
+                           "AND status='rejected'", (hour, client)) and \
+                self.db.one("SELECT COUNT(DISTINCT client) c FROM agg_reject WHERE hour=?",
+                            (hour,))["c"] >= REJECT_CLIENTS_PER_HOUR:
+            client = OTHER_CLIENTS
+        reason = ev["reason"] if ev["reason"] in REASONS else "other"
+        service = ev["service"] if ev["service"] in SERVICES else ""
+        # Detailzeilen je Client und Stunde begrenzen; gezählt wird jede Ablehnung (agg_reject)
+        seen = self.db.one("SELECT COUNT(*) c FROM deliveries WHERE status='rejected' "
+                           "AND client=? AND ts>=? AND ts<?", (client, hour, hour + 3600))["c"]
+        if seen < REJECT_ROWS_PER_HOUR:
+            self.db.x(
+                "INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,"
+                "client,sasl_user,detail,reason,service) VALUES(?,'',?,?,0,'rejected',?,0,0,?,?,?,?,?)",
+                (ev["ts"], ev["sender_domain"], ev["rcpt_domain"], ev["dsn"], client,
+                 self._tried_login(ev["sasl_user"]), ev["detail"], reason, service))
+        # genaue Zahlen: je Stunde, Grund, Dienst und Client-IP (keine vom Client gewählten Domains)
+        self.db.x("INSERT INTO agg_reject(hour,reason,service,client,count) VALUES(?,?,?,?,1) "
+                  "ON CONFLICT DO UPDATE SET count=count+1", (hour, reason, service, client))
+        self._count(ev["ts"], 0, REJECTED, REJECTED, "rejected", 0, client, "")
+
     def process(self, lines, now=None, pos=None):
         """Wertet Zeilen aus; `pos` (Log-Position danach) wird in derselben Transaktion
         gespeichert, damit nach einem Absturz nichts doppelt oder gar nicht gezählt wird."""
@@ -195,23 +362,58 @@ class Ingest:
                                    ev["sender_domain"])
                     n += 1
                 elif t == "reject":
-                    hour = ev["ts"] - ev["ts"] % 3600
-                    # Detailzeilen je Client begrenzen; gezählt wird trotzdem jede Ablehnung
-                    seen = self.db.one("SELECT COUNT(*) c FROM deliveries WHERE status='rejected' "
-                                       "AND client=? AND ts>=? AND ts<?",
-                                       (ev["client"], hour, hour + 3600))["c"]
-                    if seen < REJECT_ROWS_PER_HOUR:
-                        self.db.x(
-                            "INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,"
-                            "dsn,delay,size,client,sasl_user,detail) "
-                            "VALUES(?,'',?,?,0,'rejected',?,0,0,?,'',?)",
-                            (ev["ts"], ev["sender_domain"], ev["rcpt_domain"], ev["dsn"], ev["client"],
-                             ev["detail"]))
-                    self._count(ev["ts"], 0, REJECTED, REJECTED, "rejected", 0, ev["client"], "")
+                    self._reject(ev)
+                    n += 1
+                elif t == "too_big":
+                    meta = self.db.one("SELECT client, sasl_user, sender_domain FROM queue_meta WHERE qid=?",
+                                       (ev["qid"],))
+                    self.db.x("DELETE FROM queue_meta WHERE qid=?", (ev["qid"],))   # Mail verworfen
+                    self._reject({"ts": ev["ts"], "client": (meta["client"] if meta else "") or ev["client"],
+                                  "dsn": "5.3.4", "sender_domain": meta["sender_domain"] if meta else "",
+                                  "rcpt_domain": "", "detail": "552 5.3.4 Error: message file too big",
+                                  "reason": "too_large", "service": ev["service"],
+                                  "sasl_user": meta["sasl_user"] if meta else ""})
                     n += 1
             if pos is not None:
                 self.db.set("log_pos", pos)
         return n
+
+
+def backfill_rejections(db):
+    """Bei jedem Öffnen der Datenbank: Ablehnungen aus älteren Versionen nachtragen (ohne Grund bzw.
+    nicht in agg_reject). Verglichen wird mit agg_client – dort ist die Zahl je Stunde und Client
+    immer genau –, nachgetragen nur der Fehlbetrag: ein zweiter Aufruf, ein Absturz dazwischen oder
+    ein zwischenzeitliches Zurück auf eine ältere Version zählt nichts doppelt. Verteilt wird nach
+    den Detailzeilen, der Rest (über der Begrenzung je Stunde) geht an den häufigsten Grund, ohne
+    Detailzeilen an "other"."""
+    with db.tx():
+        for r in db.q("SELECT id, detail FROM deliveries WHERE status='rejected' AND reason=''"):
+            reason = classify(r["detail"])
+            db.x("UPDATE deliveries SET reason=?, service=? WHERE id=?",
+                 (reason, REASON_SERVICE.get(reason, ""), r["id"]))
+        have = {}
+        for r in db.q("SELECT hour, client, reason, service, count FROM agg_reject"):
+            have.setdefault((r["hour"], r["client"]), {})[(r["reason"], r["service"])] = r["count"]
+        for a in db.q("SELECT hour, client, SUM(count) c FROM agg_client WHERE status='rejected' "
+                      "GROUP BY hour, client"):
+            counted = have.get((a["hour"], a["client"]), {})
+            missing = a["c"] - sum(counted.values())
+            if missing <= 0:
+                continue
+            parts = [((x["reason"], x["service"]), x["n"]) for x in db.q(
+                "SELECT reason, service, COUNT(*) n FROM deliveries WHERE status='rejected' AND client=? "
+                "AND ts>=? AND ts<? GROUP BY reason, service ORDER BY n DESC, reason",
+                (a["client"], a["hour"], a["hour"] + 3600))] or [(("other", ""), 0)]
+            add = {}
+            for key, n in parts:
+                add[key] = min(missing, max(0, n - counted.get(key, 0)))
+                missing -= add[key]
+            add[parts[0][0]] += missing
+            for (reason, service), n in add.items():
+                if n:
+                    db.x("INSERT INTO agg_reject(hour,reason,service,client,count) VALUES(?,?,?,?,?) "
+                         "ON CONFLICT DO UPDATE SET count=count+excluded.count",
+                         (a["hour"], reason, service, a["client"], n))
 
 
 class Tailer:

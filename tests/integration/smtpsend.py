@@ -17,6 +17,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--source", help="Absenderadresse der Verbindung, z. B. 127.0.0.21")
     ap.add_argument("--count", type=int, default=1)
     ap.add_argument("--sender", default="sender@absender.example")
     ap.add_argument("--rcpt-domain", default="empfaenger.example")
@@ -28,7 +29,8 @@ def main():
     ap.add_argument("--expect-fail", action="store_true")
     a = ap.parse_args()
     try:
-        with smtplib.SMTP(a.host, a.port, local_hostname="client.test", timeout=30) as s:
+        with smtplib.SMTP(a.host, a.port, local_hostname="client.test", timeout=30,
+                          source_address=(a.source, 0) if a.source else None) as s:
             s.ehlo()
             if a.starttls:
                 ctx = ssl.create_default_context()

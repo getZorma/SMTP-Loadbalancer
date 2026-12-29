@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Integrationstest: baut das Image, startet 4 Fake-Relays und den Container (Host-Netzwerk,
 # Testports), prüft Verteilung, Sperren, Ausfall, Statistik, Login auf 587, Queue, TLS zu den
-# Relays, SIZE, Neustart nach docker kill, Dovecot-Absturz, Watchdog.
+# Relays, SIZE, Server-Einstellungen im Dashboard (Netze, Hostname, inet_protocols, DB gewinnt
+# nach Neustart), Gründe abgelehnter Einlieferungen, Neustart nach docker kill, Dovecot-Absturz, Watchdog.
 #
 #   tests/integration/run.sh            # baut smtplb:dev und testet
 #   SKIP_BUILD=1 IMAGE=smtplb:dev tests/integration/run.sh
@@ -73,11 +74,12 @@ STARTED=1
 docker run -d --name "$NAME" --init --network host \
   -e SMTP_PORT="$SMTP_PORT" -e SUBMISSION_PORT="$SUBMISSION_PORT" \
   -e HTTP_PORT="$HTTP_PORT" -e HTTP_BIND=127.0.0.1 -e DNS_PORT="$DNS_PORT" \
-  -e MAIL_HOSTNAME=lb.test.example \
-  -e RELAYS="$(echo "$RELAY_SPECS" | tr ' ' ',')" \
+  -e MAIL_HOSTNAME=lb.test.example -e MYNETWORKS=198.51.100.0/24 \
+  -e ADMIN_USER=admin -e MESSAGE_SIZE_LIMIT=52428800 -e TRUSTED_PROXIES=127.0.0.1 \
+  -e RELAYS="kaputt:99999,$(echo "$RELAY_SPECS" | tr ' ' ',')" \
   -v "$TMP/data:/data" "$IMAGE" >/dev/null
 
-for i in $(seq 60); do
+for _ in $(seq 60); do
   curl -fsS "http://127.0.0.1:$HTTP_PORT/api/health" >/dev/null 2>&1 && break
   if [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" != true ]; then
     echo "Container ist beendet" >&2; exit 1

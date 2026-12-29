@@ -110,7 +110,8 @@ class Core:
         # parallel prüfen, damit ein hängendes Relay die anderen nicht aufhält
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(
-                lambda r: health.probe(r["host"], r["port"], self.cfg.hostname), relays))
+                lambda r: health.probe(r["host"], r["port"], self.cfg.hostname,
+                                       protocols=self.cfg.inet_protocols), relays))
         for r, (ok, msg, ip, size) in zip(relays, results):
             with self.lock:
                 cur = self.db.one("SELECT host, port, healthy, health_fails, health_oks, health_ts, "
@@ -250,6 +251,7 @@ class Core:
                 detail = max(1, self.db.get_int("detail_retention_days", 14)) * 86400
                 self.db.x("DELETE FROM agg_hour WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM agg_client WHERE hour < ?", (now - keep,))
+                self.db.x("DELETE FROM agg_reject WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM deliveries WHERE ts < ?", (now - detail,))
                 self.db.x("DELETE FROM queue_meta WHERE ts < ?", (now - 8 * 86400,))
                 self.db.x("DELETE FROM audit WHERE ts < ?", (now - 365 * 86400,))

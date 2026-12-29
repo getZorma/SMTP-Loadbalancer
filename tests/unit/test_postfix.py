@@ -272,6 +272,65 @@ def test_apply_reload_failure_does_not_raise_or_flush_and_is_retried(spy, monkey
     assert len(spy.calls) == 3
 
 
+def test_inet_protocols_change_needs_stop_and_start(spy, cfg):
+    spy.apply([R(1, active=True)])                          # vor dem Start: nur Datei
+    spy.started = True
+    cfg.inet_protocols = "ipv4"
+    assert spy.apply([R(1, active=True)]) is True
+    assert spy.calls == [("postfix", "stop"), ("postfix", "start")]
+    assert params(open(os.path.join(cfg.postfix_dir, "main.cf")).read())["inet_protocols"] == "ipv4"
+    cfg.hostname = "other.example.org"                      # alles andere: reload genügt
+    spy.apply([R(1, active=True)])
+    assert spy.calls[2:] == [("postfix", "reload")]
+    spy.apply([R(1, active=True)])
+    assert len(spy.calls) == 3
+
+
+def test_inet_protocols_restart_failure_is_retried(spy, monkeypatch, cfg):
+    spy.apply([R(1, active=True)])
+    spy.started = True
+    rc = {"start": 1}
+    monkeypatch.setattr(spy, "_run", lambda *a, **k: spy.calls.append(a) or Done(rc.get(a[1], 0), "", "boom"))
+    cfg.inet_protocols = "ipv6"
+    assert spy.apply([R(1, active=True)]) is True
+    assert spy.calls == [("postfix", "stop"), ("postfix", "start")]
+    rc["start"] = 0
+    spy.apply([R(1, active=True)])                          # gleiche main.cf, aber noch nicht übernommen
+    assert spy.calls[2:] == [("postfix", "stop"), ("postfix", "start")]
+    spy.apply([R(1, active=True)])
+    assert len(spy.calls) == 4
+
+
+def test_watchdog_waits_while_postfix_restarts(pf, monkeypatch):
+    """running() darf während stop + start nicht "tot" melden (sonst beendet der Watchdog den Container)."""
+    import threading
+    stopped = threading.Event()
+    release = threading.Event()
+    state = {"up": True}
+
+    def run(*a, **k):
+        if a[1] == "stop":
+            state["up"] = False
+            stopped.set()
+            release.wait(5)
+        elif a[1] == "start":
+            state["up"] = True
+        return Done(0 if state["up"] else 1)
+    monkeypatch.setattr(pf, "_run", run)
+    t = threading.Thread(target=pf.restart)
+    t.start()
+    stopped.wait(5)
+    result = []
+    w = threading.Thread(target=lambda: result.append(pf.running()))
+    w.start()
+    w.join(0.3)
+    assert w.is_alive()                                     # wartet auf den Neustart
+    release.set()
+    t.join(5)
+    w.join(5)
+    assert result == [True]
+
+
 def test_queue_error_never_reports_zero(pf, monkeypatch):
     monkeypatch.setattr(pf, "_run", lambda *a, **k: Done(69, "", "postqueue: fatal: Queue report unavailable"))
     q = pf.queue()
@@ -358,3 +417,19 @@ def test_no_unescaped_macro_dollars(cfg):
     for m in re.finditer(r"\$(.)", text.replace("$$", "")):
         assert m.group(1) in ("m", "{"), text[max(0, m.start() - 30):m.end() + 10]
     assert "$myhostname" in text and "/^<>$$/" in text
+
+
+def test_failed_start_forces_restart_even_with_unchanged_main_cf(spy, monkeypatch, cfg):
+    """Zurück auf die zuletzt übernommene main.cf: Postfix ist gestoppt und muss trotzdem starten."""
+    spy.apply([R(1, active=True)])
+    spy.started = True
+    rc = {"start": 1}
+    monkeypatch.setattr(spy, "_run", lambda *a, **k: spy.calls.append(a) or Done(rc.get(a[1], 0), "", "boom"))
+    old, cfg.inet_protocols = cfg.inet_protocols, "ipv6"
+    spy.apply([R(1, active=True)])
+    assert spy.start_failed is True
+    cfg.inet_protocols, rc["start"] = old, 0
+    spy.calls.clear()
+    assert spy.apply([R(1, active=True)]) is True
+    assert spy.calls == [("postfix", "stop"), ("postfix", "start")] and spy.start_failed is False
+    assert spy.apply([R(1, active=True)]) is False
