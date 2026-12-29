@@ -414,7 +414,7 @@ Der Wochenbericht kommt montags ab 8 Uhr per E-Mail: Mengen im Vergleich zur Vor
 
 Unter Einstellungen, Tab "Alarme & Spam-Bremse", trägst du eine Empfängeradresse ein (leer = keine Mails). Sobald sich ändert, welche Relays aktiv sind, geht eine Mail dorthin: welches Relay herausgefallen ist und warum (Blacklist mit Namen der Liste, nicht erreichbar, Sperre im Dashboard, gelöscht), welches nachgerückt ist und der Stand aller Relays. "Testmail senden" prüft den Weg.
 
-- Absender ist `notify@<Hostname>` mit dem Hostnamen aus dem Tab "Server". Der SPF-Eintrag dieses Hostnamens sollte die öffentlichen IPs der Relays erlauben, sonst kann der Empfänger die Mail ablehnen oder als Spam einsortieren.
+- Absender ist die Adresse im Feld "Absender", ohne Eintrag `notify@<Hostname>` mit dem Hostnamen aus dem Tab "Server". Die Spam-Bremse sperrt diese Adresse nie automatisch. Der SPF-Eintrag ihrer Domain sollte die öffentlichen IPs der Relays erlauben, sonst kann der Empfänger die Mail ablehnen oder als Spam einsortieren.
 - Die Mail geht etwa 15 bis 20 Sekunden nach dem Wechsel raus; mehrere Wechsel in dieser Zeit ergeben eine Mail. Auch Wechsel durch eine manuelle Sperre oder einen geänderten Anteil aktiver Relays werden gemeldet.
 - Sie läuft über die eigenen, dann aktiven Relays und erscheint deshalb in Statistik und Zustellungen. Ist kein Relay verfügbar, wartet sie in der Warteschlange und kommt erst danach an; ein Webhook meldet das trotzdem.
 - Einen Relay-Wechsel meldet der Dienst nicht, wenn ein Reserve-Relay gelistet wird oder ausfällt oder wenn das letzte verfügbare Relay trotz Listung aktiv bleibt, denn dann wechselt nichts.

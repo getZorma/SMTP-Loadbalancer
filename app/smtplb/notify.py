@@ -26,19 +26,19 @@ ADDRESS_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
 STATES = {"active": "aktiv", "standby": "Reserve", "blocked": "gesperrt", "down": "nicht erreichbar"}
 
 
-def parse_address(value) -> str:
-    """Eine Adresse oder leer (= keine Benachrichtigung)."""
+def parse_address(value, what="Benachrichtigungsadresse") -> str:
+    """Eine Adresse oder leer (= keine Benachrichtigung bzw. Standard-Absender)."""
     if value is None:
         return ""
     v = value.strip() if isinstance(value, str) else "?"
     if v and (len(v) > 254 or not ADDRESS_RE.fullmatch(v)):
-        raise ValueError("Benachrichtigungsadresse ungültig: genau eine E-Mail-Adresse angeben, "
+        raise ValueError(f"{what} ungültig: genau eine E-Mail-Adresse angeben, "
                          "z. B. admin@example.com (ohne Umlaute)")
     return v
 
 
 def sender(cfg) -> str:
-    return f"notify@{cfg.hostname}"
+    return cfg.notify_from or f"notify@{cfg.hostname}"
 
 
 def _why(r) -> str:

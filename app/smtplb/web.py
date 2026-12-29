@@ -922,6 +922,7 @@ def create_app(cfg, db, core) -> FastAPI:
         out = {k: db.get_int(k) for k in INT_SETTINGS}
         out["dnsbl_zones"] = db.get("dnsbl_zones")
         out["notify_email"], out["notify_sender"] = db.get("notify_email"), notify.sender(cfg)
+        out["notify_from"], out["notify_default"] = db.get("notify_from"), f"notify@{cfg.hostname}"
         for k, allowed in CHOICE_SETTINGS.items():
             v = db.get(k)
             out[k] = v if v in allowed else allowed[0]
@@ -982,6 +983,11 @@ def create_app(cfg, db, core) -> FastAPI:
                 plain["notify_email"] = notify.parse_address(body["notify_email"])
             except ValueError as e:
                 raise HTTPException(400, str(e))
+        if "notify_from" in body:
+            try:
+                plain["notify_from"] = notify.parse_address(body["notify_from"], "Absenderadresse")
+            except ValueError as e:
+                raise HTTPException(400, str(e))
         if "guard_ignore" in body:
             try:
                 plain["guard_ignore"] = guard.parse_ignore(body["guard_ignore"])
@@ -1034,6 +1040,7 @@ def create_app(cfg, db, core) -> FastAPI:
                     [show(k, v) for k, v in plain.items()]
                     + [f"{k}: {settings.show(k, a)} → {settings.show(k, b)}" for k, a, b in diffs]))
             settings.assign(cfg, diffs)
+            cfg.notify_from = db.get("notify_from")
             # schreibt main.cf neu und lädt Postfix neu (inet_protocols: stop + start)
             core.reconcile()
             if core.postfix.start_failed and any(k == "inet_protocols" for k, _, _ in diffs):
@@ -1046,6 +1053,7 @@ def create_app(cfg, db, core) -> FastAPI:
                              f"Postfix startet mit inet_protocols = {cfg.inet_protocols} nicht")
                 failed = cfg.inet_protocols
                 settings.assign(cfg, back)
+                cfg.notify_from = db.get("notify_from")
                 core.reconcile()
                 raise HTTPException(400, f"IP-Protokolle: Postfix startet mit „{failed}“ auf diesem Server nicht "
                                          "(fehlt das Protokoll?). Alle Änderungen wurden zurückgenommen.")

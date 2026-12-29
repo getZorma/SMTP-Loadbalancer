@@ -102,6 +102,7 @@ class Config:
     relays_seed: list[dict] = field(default_factory=list)
     message_size_limit: int = 52428800
     admin_user: str = "admin"
+    notify_from: str = ""                      # Absender der Alarme; leer = notify@<hostname>
     trusted_proxies: list[str] = field(default_factory=list)   # Netze (CIDR)
     inet_protocols: str = "all"
     postfix_dir: str = "/etc/postfix"

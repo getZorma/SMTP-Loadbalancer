@@ -76,6 +76,7 @@ def run():
     cfg = config.load()
     db = DB(cfg.db_path)
     settings.init(cfg, db)      # Hostname, Netze, Proxys …: Datenbank > Umgebung > Standard
+    cfg.notify_from = db.get("notify_from")
     seed_relays(cfg, db)
     ensure_tls(cfg)
     postfix = Postfix(cfg)

@@ -2319,8 +2319,8 @@
         if (!ctx.alive) return;
         settings = st;
         if (parts.includes("server")) renderServer(serverWarning);
-        const snd = secAlarm.querySelector(".notify-sender");
-        if (snd) snd.textContent = st.notify_sender;      // Hostname im Tab „Server“ geändert
+        const snd = secAlarm.querySelector("input[name=notify_from]");
+        if (snd) snd.placeholder = st.notify_default;      // Hostname im Tab „Server“ geändert
         if (parts.includes("rest")) renderSettings();
         if (parts.includes("alarme")) renderAlarms(st);
         if (parts.includes("networkbox")) renderNetworkbox(st.networkbox_domains || []);
@@ -2592,10 +2592,12 @@
       const { numField, checkField } = fieldsFor(st);
       const mailTo = h("input", { type: "email", name: "notify_email", value: st.notify_email || "", maxlength: "254",
         autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "z. B. admin@example.com" });
-      const senderEl = h("span", { class: "notify-sender", text: st.notify_sender });
+      const mailFrom = h("input", { type: "email", name: "notify_from", value: st.notify_from || "", maxlength: "254",
+        autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: st.notify_default });
       const testBtn = h("button", { type: "button", class: "btn", text: "Testmail senden" });
-      const syncTest = () => { testBtn.disabled = !st.notify_email || mailTo.value.trim() !== st.notify_email; };
+      const syncTest = () => { testBtn.disabled = !st.notify_email || mailTo.value.trim() !== st.notify_email || mailFrom.value.trim() !== (st.notify_from || ""); };
       mailTo.addEventListener("input", syncTest);
+      mailFrom.addEventListener("input", syncTest);
       syncTest();
       testBtn.addEventListener("click", async () => {
         testBtn.disabled = true;
@@ -2652,8 +2654,9 @@
         h("div", { class: "fieldset", role: "group", "aria-label": "Benachrichtigung" }, h("h2", { class: "legend-title", text: "E-Mail" }),
           h("div", { class: "form-grid" },
             h("label", { class: "field span-all" }, h("span", { text: "Alarme per E-Mail an" }), mailTo,
-              h("span", { class: "hint", text: `Bei jedem Relay-Wechsel und den Problemen unten. Leer lassen für keine E-Mails. ` },
-                "Absender ist ", senderEl, ": Der SPF-Eintrag dieses Hostnamens sollte die IPs der Relays erlauben, sonst landet die Mail leicht im Spam.")),
+              h("span", { class: "hint", text: "Bei jedem Relay-Wechsel und den Problemen unten. Leer lassen für keine E-Mails." })),
+            h("label", { class: "field span-all" }, h("span", { text: "Absender" }), mailFrom,
+              h("span", { class: "hint", text: "Leer lassen für die vorgeschlagene Adresse. Der SPF-Eintrag dieser Domain sollte die IPs der Relays erlauben, sonst landet die Mail leicht im Spam." })),
             h("div", { class: "span-all" }, testBtn))),
         h("div", { class: "fieldset", role: "group", "aria-label": "Webhook" }, h("h2", { class: "legend-title", text: "Webhook" }),
           h("div", { class: "form-grid" }, h("label", { class: "field" }, h("span", { text: "Zusätzlich melden an" }), hookType), chatField, urlField,
@@ -2675,6 +2678,7 @@
         for (const f of nums) if (f.inp.value !== String(st[f.inp.name] ?? "")) body[f.inp.name] = Number(f.inp.value);
         for (const f of [al, wr]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
         if (mailTo.value.trim() !== (st.notify_email || "")) body.notify_email = mailTo.value.trim();
+        if (mailFrom.value.trim() !== (st.notify_from || "")) body.notify_from = mailFrom.value.trim();
         if (mode.value !== st.guard_mode) body.guard_mode = mode.value;
         const list = splitList(ign.value).map((x) => x.toLowerCase());
         if (list.join(" ") !== (st.guard_ignore || []).join(" ")) body.guard_ignore = list;
@@ -2697,7 +2701,7 @@
           if (ctx.alive) await loadSettings(["alarme"]);
         });
         if (!ex) refocusSave("alarme");
-        else if (ex.status !== 401) err.show(ex.message, ex.message.startsWith("Benachrichtigungsadresse") ? mailTo : /Chat-ID/.test(ex.message) ? hookChat
+        else if (ex.status !== 401) err.show(ex.message, ex.message.startsWith("Benachrichtigungsadresse") ? mailTo : ex.message.startsWith("Absenderadresse") ? mailFrom : /Chat-ID/.test(ex.message) ? hookChat
           : ex.message.startsWith("Webhook") ? hookUrl : ex.message.startsWith("Ausnahmen") ? ign : null);
       });
       setKids(secAlarm, h("div", { class: "card-head" }, h("p", { class: "muted", text: "Wer bei Problemen benachrichtigt wird und was bei auffälligem Versand passiert." })), form);

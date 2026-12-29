@@ -5,6 +5,7 @@ import pytest
 
 from conftest import audit_actions
 from smtplb import notify
+from test_web import anon, api, app_env  # noqa: F401  (Fixtures)
 
 TO = "admin@example.com"
 
@@ -144,3 +145,36 @@ def test_send_builds_message(cfg, monkeypatch, proto, host):
     assert got["m"]["From"] == "notify@relay.example.org" and got["m"]["Auto-Submitted"] == "auto-generated"
     raw = got["m"].as_bytes()
     assert raw.isascii() and got["m"].get_content().strip() == "Grüße"
+
+
+def test_custom_sender(api, app_env, monkeypatch):
+    got = []
+
+    class Fake:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def send_message(self, m, from_addr, to_addrs):
+            got.append((from_addr, m["From"]))
+    monkeypatch.setattr(smtplib, "SMTP", Fake)
+
+    def test_mail():
+        assert api.post("/api/notify/test").status_code == 200
+        return got.pop()
+    api.put("/api/settings", json={"notify_email": TO, "notify_from": " Alarm@firma.de "})
+    j = api.get("/api/settings").json()
+    assert (j["notify_from"], j["notify_sender"], j["notify_default"]) == ("Alarm@firma.de", "Alarm@firma.de", "notify@relay.example.org")
+    assert test_mail() == ("Alarm@firma.de", "Alarm@firma.de")
+    from smtplb import guard
+    assert guard.ignored(app_env.db, app_env.cfg)("address", "alarm@firma.de")
+    r = api.put("/api/settings", json={"notify_from": "a@b.de\nBcc: x@y.de"})
+    assert r.status_code == 400 and r.json()["detail"].startswith("Absenderadresse")
+    assert test_mail()[0] == "Alarm@firma.de"
+    api.put("/api/settings", json={"notify_from": ""})
+    assert test_mail()[0] == "notify@relay.example.org"

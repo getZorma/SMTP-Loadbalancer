@@ -141,6 +141,7 @@ DEFAULT_SETTINGS = {
     "detail_retention_days": "14",
     "relay_tls": "may",
     "notify_email": "",
+    "notify_from": "",            # leer = notify@<Hostname>
     "warmup_days": "3",           # so lange fährt ein freigegebenes Relay hoch (0 = sofort volle Last)
     "provider_avoid": "1",        # lehnt ein Anbieter ein Relay ab, dorthin andere Relays benutzen
     "guard_mode": "warn",         # Spam-Bremse: warn, off, block (Login, Adresse), block_ip (auch IP)

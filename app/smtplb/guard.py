@@ -51,6 +51,7 @@ def count(db, boxed, ts: int, rcpts: int, sender: str, sender_domain: str, clien
 def ignored(db, cfg):
     """-> Funktion (kind, key) -> ausgenommen?"""
     entries = db.get("guard_ignore").split()
+    own = (cfg.notify_from or f"notify@{cfg.hostname}").lower()     # sonst kämen keine Alarme mehr an
     dom, nets = domain_matcher(entries), []
     for e in entries:
         try:
@@ -59,7 +60,7 @@ def ignored(db, cfg):
             pass
 
     def match(kind, key):
-        if key in entries or kind == "address" and (key == f"notify@{cfg.hostname}" or dom(key.rpartition("@")[2])):
+        if key in entries or kind == "address" and (key == own or dom(key.rpartition("@")[2])):
             return True
         if kind == "ip":
             try:
