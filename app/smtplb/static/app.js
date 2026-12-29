@@ -68,6 +68,7 @@
     search: ["c:11,11,6.5", "m20 20-4.2-4.2"],
     shield: ["M12 3 19.5 6v5.5c0 4.6-3.2 8.1-7.5 9.5-4.3-1.4-7.5-4.9-7.5-9.5V6z", "m9 12 2 2 4-4"],
     chevron: ["m9 5.5 6.5 6.5L9 18.5"],
+    filter: ["M4 5.5h16l-6.2 7.3v5.4l-3.6 1.8v-7.2z"],
     send: ["M21 3 10.5 13.5", "M21 3l-6.5 18-4-7.5L3 9.5z"],
     plus: ["M12 5v14M5 12h14"],
     edit: ["M4 20h4L19 9l-4-4L4 16z", "m13.5 6.5 4 4"],
@@ -81,6 +82,12 @@
     logout: ["M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3", "M10 16l-4-4 4-4", "M6 12h10"],
     eye: ["M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z", "c:12,12,3"],
   };
+
+  /** Eigenständiger Verweis auf eine andere Ansicht: Text mit dezentem Pfeil, der beim Umbruch am letzten Wort bleibt */
+  function goLink(href, text) {
+    const cut = text.lastIndexOf(" ") + 1;
+    return h("a", { class: "open-btn", href }, text.slice(0, cut), h("span", { class: "nowrap" }, text.slice(cut), icon("chevron")));
+  }
 
   function icon(name, extraClass) {
     const svg = s("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.9",
@@ -793,11 +800,11 @@
           : `${ov.relays.length} konfiguriert, Soll ${ov.active_percent} %`,
           h("small", { text: ` von ${ov.target_active} Soll` })),
         tile("Warteschlange", ov.queue == null ? "?" : num(ov.queue),
-          h("a", { href: "#/warteschlange", text: ov.queue == null ? "nicht lesbar" : ov.queue ? "Mails warten auf Zustellung" : "alles zugestellt" })),
+          goLink("#/warteschlange", ov.queue == null ? "nicht lesbar" : ov.queue ? "Mails warten auf Zustellung" : "alles zugestellt")),
         tile("Gesendet · 1 h", num(ov.total_h1), `${num(sum("h1", "deferred"))} zurückgestellte Zustellversuche, ${num(sum("h1", "bounced"))} unzustellbar`),
         tile("Gesendet · 24 h", num(ov.total_h24), `${num(def24)} zurückgestellte Zustellversuche, ${num(bou24)} unzustellbar`),
         tile("Abgelehnt · 24 h", num(ov.rejected_h24),
-          h("a", { href: "#/abgelehnt?range=24h", text: ov.rejected_h24 ? "Gründe und Clients ansehen" : "nichts abgewiesen" })));
+          goLink("#/abgelehnt?range=24h", ov.rejected_h24 ? "Gründe und Clients ansehen" : "nichts abgewiesen")));
     }
 
     function shareRow(label, share, sent) {
@@ -1129,7 +1136,7 @@
           // Ablehnungen passieren vor der Verteilung und gehören zu keinem Relay
           state.relay ? keyTile("rejected", "Abgelehnt", "–", "wird nicht je Relay gezählt")
             : keyTile("rejected", "Abgelehnt", num(t.rejected), [`bei Einlieferung${share(t.rejected)} · `,
-              h("a", { href: `#/abgelehnt?range=${data.range}`, text: "Gründe" })]),
+              goLink(`#/abgelehnt?range=${data.range}`, "Gründe")]),
           keyTile(null, "Volumen", fmtBytes(t.bytes), "zugestellte Datenmenge")),
       ];
 
@@ -1561,7 +1568,7 @@
       const rows = items.map((it) => h("tr", null,
         h("td", { class: "nowrap num", title: fmtFull(it.ts), text: fmtWhen(it.ts, true) }),
         h("td", { class: "nowrap" }, badge(DSTATUS, it.status, true), it.dsn ? h("span", { class: "sub mono", text: it.dsn }) : null,
-          it.status === "rejected" && it.reason ? h("a", { class: "sub reason-link", href: rejectionLink(it), text: reasonInfo(it.reason).label }) : null),
+          it.status === "rejected" && it.reason ? h("span", { class: "sub reason-link" }, goLink(rejectionLink(it), reasonInfo(it.reason).label)) : null),
         h("td", { class: "wrap", text: it.sender_domain }),
         h("td", { class: "wrap", text: it.rcpt_domain }),
         h("td", { class: "host" }, it.relay ? it.relay : h("span", { class: "faint", text: it.status === "rejected" ? "–" : "unbekannt" })),
@@ -1771,7 +1778,7 @@
         return h("li", { class: on ? "on" : null },
           h("button", { type: "button", class: "rej-reason", "aria-pressed": String(on), dataset: { fk: `reason-${code}` },
             title: on ? "Filter aufheben" : "Liste nach diesem Grund filtern", onclick: () => setFilter({ reason: on ? "" : code }, !on) },
-          h("span", { class: "rej-name" }, icon(info.icon), info.label),
+          h("span", { class: "rej-name" }, icon(info.icon), info.label, icon("filter", "flt")),
           h("span", { class: "rej-count" }, h("b", { text: num(n) }), h("span", { class: "muted", text: fmtPct(n / (data.total || 1)) })),
           h("span", { class: "rej-bar", "aria-hidden": "true" }, fill)),
           h("p", { class: "hint" }, info.text(p), info.fix ? [" ", h("a", { href: `#/einstellungen?s=${info.fix[0]}`, text: info.fix[1] })] : null));
@@ -1823,11 +1830,11 @@
       });
     }
 
-    const ipButton = (ip, on, fk) => h("button", { type: "button", class: "link-btn mono", "aria-pressed": on == null ? null : String(on),
-      dataset: fk ? { fk } : null, title: on ? "Filter aufheben" : "Liste nach diesem Client filtern", text: clientName(ip),
-      onclick: () => setFilter({ client: on ? "" : ip }, !on) });
+    const ipButton = (ip, on, fk) => h("button", { type: "button", class: "open-btn mono", "aria-pressed": on == null ? null : String(on),
+      dataset: fk ? { fk } : null, title: on ? "Filter aufheben" : "Liste nach diesem Client filtern",
+      onclick: (e) => { e.stopPropagation(); setFilter({ client: on ? "" : ip }, !on); } }, h("span", { text: clientName(ip) }), icon("filter", "flt"));
     const copyBtn = (ip) => h("button", { type: "button", class: "btn btn-ghost btn-sm rej-copy", title: "IP kopieren",
-      "aria-label": `IP ${ip} kopieren`, onclick: () => copyIp(ip) }, icon("copy"));
+      "aria-label": `IP ${ip} kopieren`, onclick: (e) => { e.stopPropagation(); copyIp(ip); } }, icon("copy"));
 
     function clientCard() {
       const all = data.clients || [];
@@ -1837,7 +1844,8 @@
         h("ul", { class: "rej-clients" }, shown.map((c) => {
           const more = Object.keys(c.reasons || {}).length - 1;
           const on = !!c.client && state.client === c.client;
-          return h("li", { class: on ? "on" : null },
+          return h("li", { class: `${c.client ? "clickable" : ""}${on ? " on" : ""}` || null,
+            onclick: c.client ? () => setFilter({ client: on ? "" : c.client }, !on) : null },
             h("span", { class: "rej-ip" }, c.client ? [ipButton(c.client, on, `client-${c.client}`), isIp(c.client) ? copyBtn(c.client) : null]
               : h("span", { class: "faint", text: "Client unbekannt" })),
             h("b", { class: "num", title: "Ablehnungen im Zeitraum", text: num(c.count) }),

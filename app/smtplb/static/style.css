@@ -105,7 +105,8 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 [hidden] { display: none !important; }
-a { color: var(--link); }
+a { color: var(--link); text-decoration: none; font-weight: 500; }
+a:not(.btn):hover, .link-btn:hover { color: color-mix(in srgb, var(--link) 65%, var(--text)); }
 code, .mono { font-family: var(--mono); font-size: 0.92em; }
 h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
 p { margin: 0; }
@@ -165,7 +166,7 @@ p { margin: 0; }
   display: flex; align-items: center; gap: 0.6rem; padding: 0.45rem 0.6rem; border-radius: var(--radius-sm);
   color: var(--text-2); text-decoration: none; font-weight: 500; white-space: nowrap;
 }
-.nav a:hover { background: var(--hover); color: var(--text); }
+.nav a[href]:hover { background: var(--hover); color: var(--text); }
 .nav a[aria-current="page"] { background: var(--surface-3); color: var(--text); }
 .nav-ico { display: inline-flex; width: 18px; height: 18px; flex: none; }
 .nav-ico svg { width: 18px; height: 18px; }
@@ -224,8 +225,7 @@ p { margin: 0; }
 .btn-block { width: 100%; padding: 0.65rem; }
 .btn .spinner { width: 13px; height: 13px; border-width: 2px; border-top-color: currentColor; }
 .link-btn {
-  font: inherit; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer;
-  text-decoration: underline; text-underline-offset: 2px;
+  font: inherit; font-weight: 500; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer;
 }
 
 /* ---------- Formulare ---------- */
@@ -497,10 +497,15 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 }
 .open-btn span { min-width: 0; overflow-wrap: anywhere; }
 .open-btn svg { width: 12px; height: 12px; flex: none; color: var(--text-3); opacity: 0.6; transition: transform 0.12s, opacity 0.12s; }
-.clickable:hover .open-btn svg, .open-btn:focus-visible svg { color: var(--text); opacity: 1; transform: translateX(2px); }
-.open-btn:focus-visible { outline: 0; }
+.clickable:hover .open-btn svg, .open-btn:hover svg, .open-btn:focus-visible svg { color: var(--text); opacity: 1; transform: translateX(2px); }
+.open-btn svg.flt { transform: none !important; }
+a.open-btn { display: inline; font-weight: inherit; }
+a.open-btn .nowrap { white-space: nowrap; }
+a.open-btn svg { display: inline-block; vertical-align: -2px; margin-left: 0.25rem; }
+a.open-btn:hover { color: var(--text); }
+.clickable .open-btn:focus-visible { outline: 0; }
 .clickable:has(.open-btn:focus-visible) { background: var(--hover); outline: 2px solid var(--focus); outline-offset: -2px; }
-.tbl .open-btn { min-width: 11rem; }
+.tbl .clickable .open-btn { min-width: 11rem; }
 .rank .open-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rank .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .rank .name .sub { color: var(--text-2); font-size: 12px; margin-left: 0.35rem; }
@@ -702,7 +707,9 @@ table.tbl-deliv { table-layout: fixed; min-width: 1100px; }
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.3rem 0.75rem; width: 100%; padding: 0;
   font: inherit; font-size: 13px; text-align: left; color: var(--text); background: none; border: 0; cursor: pointer;
 }
-.rej-reason:hover .rej-name { text-decoration: underline; text-underline-offset: 2px; }
+.rej-reasons li:has(.rej-reason:hover), .rej-clients li.clickable:hover { background: var(--hover); }
+.rej-name svg.flt { width: 12px; height: 12px; top: 1px; color: var(--text-3); opacity: 0.6; }
+.rej-reason:hover svg.flt, .on svg.flt { color: var(--text); opacity: 1; }
 .rej-count { font-variant-numeric: tabular-nums; }
 .rej-count b { font-weight: 600; }
 .rej-count .muted { display: inline-block; min-width: 3rem; text-align: right; }
@@ -715,7 +722,7 @@ table.tbl-deliv { table-layout: fixed; min-width: 1100px; }
 .rej-clients b { font-weight: 600; font-size: 13px; text-align: right; }
 .rej-clients .hint:last-child { text-align: right; }
 .rej-ip { display: flex; align-items: center; gap: 0.25rem; min-width: 0; font-size: 13px; }
-.rej-ip .link-btn, .tbl-rej .link-btn { text-align: left; overflow-wrap: anywhere; min-width: 0; }
+.rej-ip .open-btn, .tbl-rej .open-btn { text-align: left; overflow-wrap: anywhere; min-width: 0; }
 .rej-copy { padding: 0.2rem 0.3rem; flex: none; }
 .rej-more { padding: 0.55rem 1.25rem 0.7rem; border-top: 1px solid var(--border); font-size: 13px; }
 .rej-list { scroll-margin-top: 1rem; }
