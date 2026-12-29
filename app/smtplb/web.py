@@ -172,6 +172,7 @@ def create_app(cfg, db, core) -> FastAPI:
             "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
         if request.url.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
+            resp.headers["X-App-Version"] = __version__     # offene Tabs erkennen daran ein Update
         elif request.url.path.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-cache"      # immer per ETag nachfragen
         return resp

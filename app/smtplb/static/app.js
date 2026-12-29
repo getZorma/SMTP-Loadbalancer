@@ -197,6 +197,19 @@
     return "";
   }
 
+  /** Der Server wurde aktualisiert, dieser Tab läuft noch mit altem Code: neu geladen wird beim nächsten
+   *  Wechsel der Ansicht (route), damit keine angefangenen Eingaben verloren gehen, oder per Klick. */
+  let loadedVersion = null, outdated = false;
+  function checkVersion(v) {
+    if (!v || outdated) return;
+    if (loadedVersion === null) { loadedVersion = v; return; }
+    if (v === loadedVersion) return;
+    outdated = true;
+    $("#toasts").appendChild(h("div", { class: "toast info", role: "status" }, icon("info"),
+      h("div", { class: "t-body" }, h("strong", { text: `Neue Version ${v}` }),
+        h("a", { href: location.href, text: "Dashboard neu laden", onclick: (e) => { e.preventDefault(); location.reload(); } }))));
+  }
+
   async function api(method, path, body) {
     const opts = { method, credentials: "same-origin", headers: { Accept: "application/json" } };
     if (method !== "GET") {
@@ -210,6 +223,7 @@
     } catch (e) {
       throw new ApiError(0, "Server nicht erreichbar – Netzwerkverbindung prüfen.");
     }
+    checkVersion(res.headers.get("X-App-Version"));
     let data = null;
     try { data = await res.json(); } catch (e) { /* kein JSON */ }
     if (res.status === 401 && path !== "/api/login") {
@@ -486,6 +500,7 @@
     const { name, params } = parseHash();
     // Gleiche Ansicht, nur andere Parameter: Ansichten mit onParams (Tabs) reagieren selbst, statt neu aufgebaut zu werden
     if (app.ctx && app.view === name && app.ctx.onParams) { tip.hide(); app.ctx.onParams(params); return; }
+    if (outdated) { location.reload(); return; }
     if (app.ctx) app.ctx.destroy();
     tip.hide();
     app.view = name;

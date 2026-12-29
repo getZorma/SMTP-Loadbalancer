@@ -1725,3 +1725,8 @@ class TestNotify:
             raise ConnectionRefusedError("nein")
         monkeypatch.setattr(web.notify, "send_test", fail)
         assert api.post("/api/notify/test").status_code == 502
+
+
+def test_api_announces_version(api, anon):
+    assert api.get("/api/overview").headers["x-app-version"] == __version__
+    assert anon.get("/api/overview").headers["x-app-version"] == __version__      # auch bei 401
