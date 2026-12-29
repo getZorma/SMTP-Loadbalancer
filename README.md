@@ -303,7 +303,7 @@ sudo chmod 600 data/tls/key.pem
 Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat sieben Bereiche, dazu "Abmelden":
 
 - **Übersicht**: Zustandsbanner (mit Hinweis und Link zu den Einstellungen, wenn noch kein Relay angelegt ist oder außer dem Server selbst niemand einliefern darf, weil es weder erlaubte Netze noch SMTP-Benutzer gibt), alle Relays mit Zustand (aktiv, standby, gesperrt, nicht erreichbar), Hinweis bei Notbetrieb ("aktiv trotz Sperre", "wird aber weiter benutzt"), Lastanteil (Anteil an den erfolgreichen Übergaben der letzten Stunde bzw. 24 Stunden), Zahl der zurückgestellten Zustellversuche und Bounces, angekündigte Höchstgröße (SIZE), Blacklist-Ergebnis, Ergebnis des letzten SMTP-Tests und letzter Fehler. Hier sperrst du Relays (mit Begründung und optionalem Ablaufdatum) und gibst sie wieder frei. "Jetzt prüfen" startet Erreichbarkeitstest und Blacklist-Abfrage sofort.
-- **Statistik**: Verlauf und Ranglisten für 24 Stunden, 7, 30 oder 90 Tage: Last je Relay, Absenderdomains, Empfängerdomains, einliefernde Clients (IP und Login). Auf ein Relay einschränkbar (die Clients-Liste gibt es nur gesamt).
+- **Statistik**: Verlauf und Ranglisten für 24 Stunden, 7, 30 oder 90 Tage: Last je Relay, Absenderdomains, Empfängerdomains, einliefernde Clients (IP und Login). Ein Klick auf eine Domain öffnet ein Fenster mit den einzelnen E-Mail-Adressen dieser Domain (höchstens die 500 häufigsten). Auf ein Relay einschränkbar (die Clients-Liste gibt es nur gesamt).
 - **Zustellungen**: einzelne Zustellversuche mit Status, Relay, Domains, Client und Antwort des Relays. Filter nach Status und Relay. Die Suche findet Teile von Domains, Client-IP, Login, Queue-ID und Antworttext, auch bei abgelehnten Einlieferungen: Wer eine fehlende Mail sucht, findet sie hier auch dann, wenn sie nicht angenommen wurde. Ohne Suche fehlen die Ablehnungen in der Liste, damit viele davon die Zustellungen nicht verdrängen.
 - **Abgelehnt**: Einlieferungen, die der Loadbalancer nicht angenommen hat, mit Grund (siehe [Abgelehnte Einlieferungen](#abgelehnte-einlieferungen)).
 - **Warteschlange**: aktuelle Mails in der Postfix-Warteschlange (Domains, Grund der Verzögerung). "Jetzt zustellen" stößt einen Zustellversuch für alle sofort an.
@@ -354,23 +354,24 @@ Alles liegt in `data/` neben `setup.sh`. Die Unterverzeichnisse gehören root (d
 
 **Was im Dashboard (Datenbank) steht:**
 
-- Absender- und Empfängerdomain (nicht die vollständige Adresse),
+- Absender- und Empfängerdomain,
+- seit Version 1.4 die vollständigen Absender- und Empfängeradressen angenommener Mails, als Summen je Stunde, Relay und Status (für die Adressliste in der Statistik). Beim ersten Start nach dem Update trägt der Dienst sie einmalig aus dem noch vorhandenen `mail.log` nach,
 - IP des Clients und, bei Port 587, den Login-Namen,
 - Zeitpunkt, Größe, Status (zugestellt, zurückgestellt, unzustellbar, abgelehnt), Relay und die Statusmeldung des Relays bzw. von Postfix (höchstens 300 Zeichen),
 - bei abgelehnten Einlieferungen: Zeitpunkt, Grund, Port, IP des Clients, die von ihm behaupteten Absender- und Empfängerdomains (ungeprüft), der Antworttext mit unkenntlich gemachten Postfachnamen und, wenn Postfix ihn protokolliert, der versuchte Login-Name (höchstens 64 Zeichen; auch ein vertippter). Hat er die Form einer E-Mail-Adresse und ist kein angelegter SMTP-Benutzer, bleibt nur die Domain (`…@example.com`). Das versuchte Passwort wird nie gespeichert. Dazu Summen je Stunde, Grund, Port und Client-IP.
 
-Nicht gespeichert werden Betreff, Inhalt und die vollständigen Absender- und Empfängeradressen der Mails. (Ein SMTP-Benutzer, den du selbst in Form einer Adresse anlegst, steht als Login-Name vollständig in der Datenbank.) Die Statusmeldung ist freier Text des Relays; manche Relays wiederholen darin die Empfängeradresse (z. B. `550 5.1.1 <name@example.com>: Recipient address rejected`). Vor dem Speichern ersetzt der Dienst darin jede Adresse durch `…@domain` (im Beispiel: `550 5.1.1 …@example.com: Recipient address rejected`). Das gilt auch für den Grund der Verzögerung in der Ansicht "Warteschlange".
+Nicht gespeichert werden Betreff und Inhalt der Mails und die vollständigen Adressen abgelehnter Einlieferungen. (Ein SMTP-Benutzer, den du selbst in Form einer Adresse anlegst, steht als Login-Name vollständig in der Datenbank.) Die Statusmeldung ist freier Text des Relays; manche Relays wiederholen darin die Empfängeradresse (z. B. `550 5.1.1 <name@example.com>: Recipient address rejected`). Vor dem Speichern ersetzt der Dienst darin jede Adresse durch `…@domain` (im Beispiel: `550 5.1.1 …@example.com: Recipient address rejected`). Das gilt auch für den Grund der Verzögerung in der Ansicht "Warteschlange".
 
 Rechte: `data/db/` ist nur für root lesbar (0700, Datenbankdateien 0600), ebenso `data/log/` (0700). `data/` selbst bleibt für Postfix durchsuchbar.
 
-**`data/log/mail.log` enthält dagegen die vollständigen Absender- und Empfängeradressen** (Zeilen mit `from=<…>` und `to=<…>`), dazu Client-IPs und Login-Namen, und für jede Mail Größe, Relay und Status. Die Datenbank des Dashboards enthält nur Domains, Client-IPs und Login-Namen, das Postfix-Log aber alles. Beschränke den Zugriff auf `data/` (Rechte, Backups, Log-Sammler) entsprechend und berücksichtige die Datei in deiner Aufbewahrungs- und Löschpflicht. Sie wird nur nach Größe rotiert (50 MB, 5 Dateien), nicht nach Alter.
+**`data/log/mail.log` enthält ebenfalls die vollständigen Absender- und Empfängeradressen** (Zeilen mit `from=<…>` und `to=<…>`), dazu Client-IPs und Login-Namen, und für jede Mail Größe, Relay und Status. Anders als die Datenbank enthält es auch die Adressen abgelehnter Einlieferungen und jede Mail einzeln. Beschränke den Zugriff auf `data/` (Rechte, Backups, Log-Sammler) entsprechend und berücksichtige die Datei in deiner Aufbewahrungs- und Löschpflicht. Sie wird nur nach Größe rotiert (50 MB, 5 Dateien), nicht nach Alter.
 
 Aufbewahrung in der Datenbank (Standard, im Dashboard unter Einstellungen einstellbar):
 
 - Einzelne Zustellungen und einzelne Ablehnungen: 14 Tage ("Einzelne Zustellungen aufbewahren", 1 bis 365).
-- Stündliche Summen der Statistik, auch der Ablehnungen je Client-IP: 90 Tage ("Statistik aufbewahren", 1 bis 3650).
+- Stündliche Summen der Statistik, auch je E-Mail-Adresse und der Ablehnungen je Client-IP: 90 Tage ("Statistik aufbewahren", 1 bis 3650).
 - Protokoll der Änderungen: 365 Tage (fest).
-- Metadaten der Mails in der Warteschlange (Client-IP, Login, Absenderdomain): 8 Tage (fest).
+- Metadaten der Mails in der Warteschlange (Client-IP, Login, Absenderadresse): 8 Tage (fest).
 
 Ältere Einträge löscht der Dienst automatisch (alle 10 Minuten).
 

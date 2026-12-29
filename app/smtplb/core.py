@@ -250,6 +250,7 @@ class Core:
                 keep = max(1, self.db.get_int("retention_days", 90)) * 86400
                 detail = max(1, self.db.get_int("detail_retention_days", 14)) * 86400
                 self.db.x("DELETE FROM agg_hour WHERE hour < ?", (now - keep,))
+                self.db.x("DELETE FROM agg_addr WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM agg_client WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM agg_reject WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM deliveries WHERE ts < ?", (now - detail,))

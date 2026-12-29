@@ -1649,3 +1649,54 @@ class TestStaticCaching:
         assert r.headers["cache-control"] == "no-cache"
         r2 = api.get("/static/app.js", headers={"If-None-Match": r.headers["etag"]})
         assert r2.status_code == 304
+
+
+class TestStatsAddresses:
+    NOW = TestStats.NOW
+    clock = TestStats.clock
+
+    @staticmethod
+    def add(db, hour, address, count=1, status="sent", relay=1, kind="rcpt", domain="b.org"):
+        db.x("INSERT INTO agg_addr VALUES(?,?,?,?,?,?,?)", (hour, kind, domain, address, relay, status, count))
+
+    def get(self, api, **kw):
+        return api.get("/api/stats/addresses", params={"domain": "b.org", "kind": "rcpt", **kw})
+
+    def test_requires_login(self, anon):
+        assert self.get(anon).status_code == 401
+
+    def test_list_filter_and_unknown(self, api, app_env):
+        db, cur = app_env.db, self.NOW - self.NOW % 3600
+        agg(db, cur, "sent", 9)
+        agg(db, cur, "deferred", 1, relay=2)
+        self.add(db, cur, "x@b.org", 2)
+        self.add(db, cur - 3600, "x@b.org", 1)
+        self.add(db, cur, "y@b.org", 1, "deferred", relay=2)
+        self.add(db, cur - 23 * 3600, "z@b.org", 1)
+        self.add(db, cur - 24 * 3600, "alt@b.org", 5)                    # außerhalb des Zeitraums
+        self.add(db, cur, "x@a.org", 5, domain="a.org")
+        self.add(db, cur, "s@b.org", 5, kind="sender")
+        j = self.get(api).json()
+        assert j["items"] == [
+            {"name": "x@b.org", "sent": 3, "deferred": 0, "bounced": 0, "total": 3},
+            {"name": "y@b.org", "sent": 0, "deferred": 1, "bounced": 0, "total": 1},
+            {"name": "z@b.org", "sent": 1, "deferred": 0, "bounced": 0, "total": 1}]
+        assert (j["total"], j["addresses"], j["unknown"]) == (10, 3, 5)
+        j = self.get(api, relay=2).json()
+        assert [i["name"] for i in j["items"]] == ["y@b.org"] and (j["total"], j["unknown"]) == (1, 0)
+        assert [i["name"] for i in self.get(api, kind="sender").json()["items"]] == ["s@b.org"]
+        assert self.get(api, range="30d").json()["addresses"] == 4
+
+    def test_empty_and_limit(self, api, app_env, monkeypatch):
+        assert self.get(api).json()["items"] == []
+        cur = self.NOW - self.NOW % 3600
+        agg(app_env.db, cur, "sent", 3)
+        for n in "abc":
+            self.add(app_env.db, cur, f"{n}@b.org")
+        monkeypatch.setattr(web, "ADDRESS_ROWS", 2)
+        j = self.get(api).json()
+        assert len(j["items"]) == 2 and j["addresses"] == 3 and j["unknown"] == 0
+
+    @pytest.mark.parametrize("bad", [{"kind": "x"}, {"range": "1h"}, {"domain": ""}, {"domain": "a" * 256}])
+    def test_invalid(self, api, bad):
+        assert self.get(api, **bad).status_code == 400

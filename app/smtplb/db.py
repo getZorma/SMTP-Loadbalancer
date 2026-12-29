@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE TABLE IF NOT EXISTS queue_meta (
   qid TEXT PRIMARY KEY, ts INTEGER NOT NULL, client TEXT NOT NULL DEFAULT '',
   sasl_user TEXT NOT NULL DEFAULT '', sender_domain TEXT NOT NULL DEFAULT '',
-  size INTEGER NOT NULL DEFAULT 0, counted INTEGER NOT NULL DEFAULT 0);
+  size INTEGER NOT NULL DEFAULT 0, counted INTEGER NOT NULL DEFAULT 0,
+  sender TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, qid TEXT NOT NULL,
   sender_domain TEXT NOT NULL, rcpt_domain TEXT NOT NULL, relay_id INTEGER NOT NULL,
@@ -57,6 +58,11 @@ CREATE TABLE IF NOT EXISTS agg_hour (
   rcpt_domain TEXT NOT NULL, status TEXT NOT NULL,
   count INTEGER NOT NULL, bytes INTEGER NOT NULL,
   PRIMARY KEY (hour, relay_id, sender_domain, rcpt_domain, status)) WITHOUT ROWID;
+-- wie agg_hour, je vollständiger Adresse (kind: 'sender' oder 'rcpt')
+CREATE TABLE IF NOT EXISTS agg_addr (
+  hour INTEGER NOT NULL, kind TEXT NOT NULL, domain TEXT NOT NULL, address TEXT NOT NULL,
+  relay_id INTEGER NOT NULL, status TEXT NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (hour, kind, domain, address, relay_id, status)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS agg_reject (
   hour INTEGER NOT NULL, reason TEXT NOT NULL, service TEXT NOT NULL, client TEXT NOT NULL,
   count INTEGER NOT NULL,
@@ -88,6 +94,7 @@ MIGRATIONS = [
     ("relays", "size_limit", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "created", "INTEGER NOT NULL DEFAULT 0"),
     ("queue_meta", "counted", "INTEGER NOT NULL DEFAULT 0"),
+    ("queue_meta", "sender", "TEXT NOT NULL DEFAULT ''"),
     # Ablehnungen mit Grund und Dienst (Port 25/587); alte Zeilen: backfill_rejections
     ("deliveries", "reason", "TEXT NOT NULL DEFAULT ''"),
     ("deliveries", "service", "TEXT NOT NULL DEFAULT ''"),
@@ -103,7 +110,7 @@ CREATE INDEX IF NOT EXISTS deliveries_rejected_ts ON deliveries(ts) WHERE status
 class DB:
     def __init__(self, path: str):
         if path != ":memory:":
-            # Passwort-Hashes, Sitzungen, Domains: nur für root lesbar
+            # Passwort-Hashes, Sitzungen, Adressen: nur für root lesbar
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
             os.chmod(os.path.dirname(path), 0o700)
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)

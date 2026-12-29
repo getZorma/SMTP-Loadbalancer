@@ -536,6 +536,7 @@ def test_maintenance_loop_prunes_old_rows(core, db, postfix):
     db.x("INSERT INTO agg_hour VALUES(?,1,'a','b','sent',1,1)", (old,))
     db.x("INSERT INTO agg_hour VALUES(?,1,'a','b','sent',1,1)", (fresh,))
     db.x("INSERT INTO agg_client VALUES(?, 'c','u','sent',1)", (old,))
+    db.x("INSERT INTO agg_addr VALUES(?,'rcpt','b','x@b',1,'sent',1), (?,'rcpt','b','x@b',1,'sent',1)", (old, fresh))
     db.x("INSERT INTO agg_reject VALUES(?,'other','smtp','c',1), (?,'other','smtp','c',1)", (old, fresh))
     db.x("INSERT INTO deliveries(ts,qid,sender_domain,rcpt_domain,relay_id,status,dsn,delay,size,client,"
          "sasl_user,detail) VALUES(?,'q','a','b',1,'sent','2.0.0',0,0,'','','')", (now - 30 * 86400,))
@@ -548,6 +549,7 @@ def test_maintenance_loop_prunes_old_rows(core, db, postfix):
     core.maintenance_loop()
     assert [r["hour"] for r in db.q("SELECT hour FROM agg_hour")] == [fresh]
     assert db.q("SELECT * FROM agg_client") == []
+    assert [r["hour"] for r in db.q("SELECT hour FROM agg_addr")] == [fresh]
     assert [r["hour"] for r in db.q("SELECT hour FROM agg_reject")] == [fresh]
     assert [r["ts"] for r in db.q("SELECT ts FROM deliveries")] == [fresh]
     assert [r["token"] for r in db.q("SELECT token FROM sessions")] == ["live"]

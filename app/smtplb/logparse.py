@@ -1,8 +1,11 @@
 """Postfix-Log auswerten: Zustellungen pro Relay, Absender-/Empfängerdomain, Client, Ablehnungen."""
+import glob
+import gzip
 import logging
 import os
 import re
 import time
+from collections import Counter
 
 log = logging.getLogger("smtplb.log")
 
@@ -63,7 +66,7 @@ SERVICES = ("smtp", "submission")   # Port 25 bzw. 587 (Syslog-Name postfix/smtp
 # für alte Zeilen ohne Dienst: diese Gründe kommen nur auf einem Port vor
 REASON_SERVICE = {"not_whitelisted": "smtp", "auth_required": "submission", "auth_failed": "submission",
                   "tls_required": "submission"}
-# Adressen in SMTP-Antworten: nur die Domain bleibt (die Datenbank enthält keine Postfächer)
+# Adressen in SMTP-Antworten: nur die Domain bleibt (vollständige Adressen stehen nur in agg_addr/queue_meta)
 _ANGLE_ADDR = re.compile(r"<(?:\"[^\"]*\"|[^<>\s\"]*)@([^<>@\s]+)>")
 _BARE_ADDR = re.compile(r"(?:\"[^\"]*\"|[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+)@(\[[^\]\s]*\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)")
 
@@ -115,6 +118,11 @@ def domain_of(addr: str) -> str:
     return d[:255] or "(unbekannt)"
 
 
+def norm_addr(addr: str) -> str:
+    """Adresse für die Statistik: Groß-/Kleinschreibung zusammengefasst, Länge begrenzt."""
+    return addr.strip().lower().rstrip(".")[:320]
+
+
 def _reject_domain(addr: str) -> str:
     """Wie domain_of, für Ablehnungen (ungeprüfte Adresse): ohne gültige Domain nie Teile des Postfachs."""
     d = domain_of(addr)
@@ -164,11 +172,11 @@ def parse_line(line: str, now=None) -> dict | None:
         f = FROM_RE.match(msg)
         if f:
             return {"type": "from", "qid": f["qid"], "sender_domain": domain_of(f["from"]),
-                    "size": int(f["size"])}
+                    "sender": norm_addr(f["from"]), "size": int(f["size"])}
         x = EXPIRED_RE.match(msg)
         if x:  # Zustellfrist abgelaufen: eine Zeile je Mail, keine to=-Zeilen mehr
             return {"type": "expired", "ts": parse_ts(m, now), "qid": x["qid"],
-                    "sender_domain": domain_of(x["from"])}
+                    "sender_domain": domain_of(x["from"]), "sender": norm_addr(x["from"])}
     if prog in ("qmgr", "postsuper"):
         r = REMOVED_RE.match(msg)
         if r:
@@ -177,7 +185,7 @@ def parse_line(line: str, now=None) -> dict | None:
     t = TO_RE.match(msg)
     if t and t["status"] in STATUS_MAP:
         ev = {"type": "delivery", "ts": parse_ts(m, now), "qid": t["qid"],
-              "rcpt_domain": domain_of(t["to"]), "status": STATUS_MAP[t["status"]],
+              "rcpt_domain": domain_of(t["to"]), "rcpt": norm_addr(t["to"]), "status": STATUS_MAP[t["status"]],
               "dsn": t["dsn"], "delay": float(t["delay"]),
               "detail": mask_addresses(t["detail"] or "")[:300],
               "relay_host": "", "relay_ip": "", "relay_port": 0}
@@ -276,7 +284,14 @@ class Ingest:
             "INSERT INTO agg_client(hour,client,sasl_user,status,count) VALUES(?,?,?,?,1) "
             "ON CONFLICT DO UPDATE SET count=count+1", (hour, client, sasl, status))
 
-    def _delivery(self, ts, qid, rcpt, rid, status, dsn, delay, detail, sender=None):
+    def _count_addr(self, ts, kind, domain, address, relay_id, status, n=1):
+        if address:     # leer: Bounce, oder die Adresse stand nicht im Log
+            self.db.x(
+                "INSERT INTO agg_addr(hour,kind,domain,address,relay_id,status,count) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT DO UPDATE SET count=count+excluded.count",
+                (ts - ts % 3600, kind, domain, address, relay_id, status, n))
+
+    def _delivery(self, ts, qid, rcpt, rid, status, dsn, delay, detail, sender=None, sender_addr="", rcpt_addr=""):
         meta = self.db.one("SELECT * FROM queue_meta WHERE qid=?", (qid,))
         sender = sender or (meta["sender_domain"] if meta else "") or "(unbekannt)"
         client = meta["client"] if meta else ""
@@ -292,6 +307,8 @@ class Ingest:
             "delay,size,client,sasl_user,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (ts, qid, sender, rcpt, rid, status, dsn, delay, size, client, sasl, detail))
         self._count(ts, rid, sender, rcpt, status, counted, client, sasl)
+        self._count_addr(ts, "sender", sender, sender_addr or (meta["sender"] if meta else ""), rid, status)
+        self._count_addr(ts, "rcpt", rcpt, rcpt_addr, rid, status)
 
     def _tried_login(self, name) -> str:
         """Versuchter Login: angelegte SMTP-Benutzer im Klartext. Ein unbekannter Name in Form einer
@@ -346,20 +363,21 @@ class Ingest:
                               "sasl_user=excluded.sasl_user",
                               (ev["qid"], int(now or time.time()), ev["client"], ev["sasl_user"]))
                 elif t == "from":
-                    self.db.x("INSERT INTO queue_meta(qid,ts,sender_domain,size) VALUES(?,?,?,?) "
+                    self.db.x("INSERT INTO queue_meta(qid,ts,sender_domain,sender,size) VALUES(?,?,?,?,?) "
                               "ON CONFLICT(qid) DO UPDATE SET sender_domain=excluded.sender_domain, "
-                              "size=excluded.size",
-                              (ev["qid"], int(now or time.time()), ev["sender_domain"], ev["size"]))
+                              "sender=excluded.sender, size=excluded.size",
+                              (ev["qid"], int(now or time.time()), ev["sender_domain"], ev["sender"],
+                               ev["size"]))
                 elif t == "removed":
                     self.db.x("DELETE FROM queue_meta WHERE qid=?", (ev["qid"],))
                 elif t == "delivery":
                     self._delivery(ev["ts"], ev["qid"], ev["rcpt_domain"], self._relay_id(ev, relays),
-                                   ev["status"], ev["dsn"], ev["delay"], ev["detail"])
+                                   ev["status"], ev["dsn"], ev["delay"], ev["detail"], rcpt_addr=ev["rcpt"])
                     n += 1
                 elif t == "expired":
                     self._delivery(ev["ts"], ev["qid"], "(unbekannt)", 0, "bounced", "", 0,
                                    "Zustellfrist abgelaufen, an den Absender zurückgeschickt",
-                                   ev["sender_domain"])
+                                   ev["sender_domain"], sender_addr=ev["sender"])
                     n += 1
                 elif t == "reject":
                     self._reject(ev)
@@ -377,6 +395,65 @@ class Ingest:
             if pos is not None:
                 self.db.set("log_pos", pos)
         return n
+
+
+def backfill_addresses(db, path, stop=None):
+    """Einmalig nach dem Update: Adressen (agg_addr) aus dem noch vorhandenen Postfix-Log nachtragen, bis
+    zu der Stelle, die schon ausgewertet ist; alles danach zählt Ingest. Muss vor dem Tailer laufen."""
+    if db.get("addr_backfill"):
+        return
+    inode, _, off = db.get("log_pos", "").partition(":")
+    sources = [(p, None) for p in sorted(glob.glob(glob.escape(path) + ".*"))]
+    try:
+        if inode == str(os.stat(path).st_ino):
+            sources.append((path, int(off)))
+    except FileNotFoundError:
+        pass
+    if not db.one("SELECT 1 FROM agg_hour LIMIT 1"):    # neue Installation: nichts nachzutragen
+        sources = []
+    ingest = Ingest(db)
+    relays = db.q("SELECT id, host, port, last_ip FROM relays")
+    oldest = time.time() - max(1, db.get_int("retention_days", 90)) * 86400
+    senders, counts = {}, Counter()
+    for p, limit in sources:
+        try:
+            now = os.path.getmtime(p) + 60      # Zeilen ohne Jahr: am Alter der Datei ausrichten
+            with (gzip.open if p.endswith(".gz") else open)(p, "rb") as f:
+                read = 0
+                for raw in f:
+                    read += len(raw)
+                    if limit is not None and read > limit:
+                        break
+                    if stop is not None and stop.is_set():
+                        return                  # beim nächsten Start von vorn
+                    if b"=<" not in raw and b": removed" not in raw:
+                        continue
+                    ev = parse_line(raw.decode("utf-8", "replace"), now)
+                    if not ev:
+                        continue
+                    if ev["type"] == "from":
+                        senders[ev["qid"]] = (ev["sender_domain"], ev["sender"])
+                    elif ev["type"] == "removed":
+                        senders.pop(ev["qid"], None)
+                    elif ev["type"] in ("delivery", "expired"):
+                        hour = ev["ts"] - ev["ts"] % 3600
+                        if hour < oldest:
+                            continue
+                        if ev["type"] == "expired":
+                            counts[hour, "sender", ev["sender_domain"], ev["sender"], 0, "bounced"] += 1
+                            continue
+                        rid = ingest._relay_id(ev, relays)
+                        dom, addr = senders.get(ev["qid"], ("", ""))
+                        counts[hour, "sender", dom, addr, rid, ev["status"]] += 1
+                        counts[hour, "rcpt", ev["rcpt_domain"], ev["rcpt"], rid, ev["status"]] += 1
+        except (OSError, EOFError, ValueError) as e:
+            log.warning("Adressen aus %s nicht vollständig nachgetragen: %s", p, e)
+    with db.tx():
+        for (hour, *key), n in counts.items():
+            ingest._count_addr(hour, *key, n)
+        db.set("addr_backfill", "1")
+    if counts:
+        log.info("Adress-Statistik aus dem vorhandenen Postfix-Log nachgetragen")
 
 
 def backfill_rejections(db):
@@ -459,6 +536,10 @@ class Tailer:
         return True
 
     def run(self):
+        try:
+            backfill_addresses(self.db, self.path, self.stop)
+        except Exception:
+            log.exception("Adressen konnten nicht nachgetragen werden")
         f, inode = None, None
         while not self.stop.is_set():
             try:

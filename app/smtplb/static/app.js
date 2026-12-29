@@ -309,6 +309,20 @@
     });
   }
 
+  /** Modales Fenster nur zum Ansehen (Esc, Schließen oder Klick daneben). -> <dialog> */
+  function openInfo({ title, sub, body }) {
+    const close = h("button", { type: "button", class: "btn", text: "Schließen", onclick: () => dlg.close() });
+    const dlg = h("dialog", { class: "wide", "aria-label": title },
+      h("div", { class: "dlg" }, h("h2", { class: "wrap", text: title }), h("p", { class: "dlg-sub", text: sub }),
+        body, h("div", { class: "form-actions" }, close)));
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    close.focus();
+    return dlg;
+  }
+
   function confirmDialog({ title, text, confirmLabel = "Bestätigen", danger = false, extra }) {
     return openDialog({
       title, submitLabel: confirmLabel, submitClass: danger ? "btn-danger-solid" : "btn-primary", focusCancel: danger,
@@ -1141,6 +1155,42 @@
       setKids(content, ...parts);
     }
 
+    /** Fenster mit den einzelnen Adressen einer Domain, gleicher Zeitraum und gleiches Relay wie die Statistik */
+    function openAddresses(domain, kind) {
+      tip.hide();
+      const box = h("div", { class: "addr-box" }, loading());
+      const relayName = state.relay ? (app.relays.find((r) => String(r.id) === state.relay) || {}).label || `Relay ${state.relay}` : "";
+      const dlg = openInfo({
+        title: domain, body: box,
+        sub: `${kind === "sender" ? "Absenderadressen" : "Empfängeradressen"} · ${RANGES.find((r) => r[0] === state.range)[1]}${relayName ? " · " + relayName : ""}`,
+      });
+      ctx.onCleanup(() => dlg.close());
+      const q = new URLSearchParams({ domain, kind, range: state.range });
+      if (state.relay) q.set("relay", state.relay);
+      const cols = SERIES.filter((sr) => sr.key !== "rejected");    // Ablehnungen werden keiner Domain zugeordnet
+      const fetchList = async () => {
+        setKids(box, loading());
+        try {
+          const d = await api("GET", `/api/stats/addresses?${q}`);
+          if (!dlg.isConnected) return;
+          const notes = [];
+          if (d.addresses > d.items.length) notes.push(`Die ${num(d.items.length)} häufigsten von ${num(d.addresses)} Adressen.`);
+          if (d.unknown) notes.push(`Bei ${num(d.unknown)} von ${num(d.total)} Vorgängen ist die Adresse nicht bekannt. Adressen werden erst seit Version 1.4 gespeichert.`);
+          setKids(box,
+            d.items.length ? h("div", { class: "table-scroll" }, tableEl(
+              ["Adresse", ...cols.map((sr) => ({ t: sr.label, cls: "r" })), { t: "gesamt", cls: "r" }],
+              d.items.map((it) => h("tr", null, h("td", { class: "wrap", text: it.name }),
+                ...cols.map((sr) => h("td", { class: "r", text: num(it[sr.key]) })),
+                h("td", { class: "r", text: num(it.total) })))))
+              : empty("info", "Keine Adressen", "Für diesen Zeitraum sind keine einzelnen Adressen gespeichert."),
+            notes.length ? h("p", { class: "muted addr-note", text: notes.join(" ") }) : null);
+        } catch (e) {
+          if (dlg.isConnected && e.status !== 401) setKids(box, errorBox(e, fetchList));
+        }
+      };
+      fetchList();
+    }
+
     function rankCard(title, items, kind, unavailable) {
       const card = h("section", { class: "card", "aria-label": title },
         h("div", { class: "card-head" }, h("h3", { text: title }),
@@ -1148,13 +1198,18 @@
       if (unavailable) { card.appendChild(empty("info", "Nicht verfügbar", unavailable)); return card; }
       if (!items.length) { card.appendChild(empty("chart", "Keine Daten", "Im gewählten Zeitraum gibt es hier nichts anzuzeigen.")); return card; }
       const nameOf = (it) => (it.name === "" || it.name == null ? "(leer)" : String(it.name));
+      // „(bounce)“, „(unbekannt)“ sind Sammelnamen ohne Adressen
+      const hasAddresses = (it) => (kind === "sender" || kind === "rcpt") && it.name && !it.name.startsWith("(");
+      const addrBtn = (it, onclick) => h("button", { type: "button", class: "link-btn", text: it.name, onclick,
+        "aria-haspopup": "dialog", "aria-label": `${it.name}: Adressen anzeigen` });
       if (state.table) {
         card.appendChild(tableEl(
           [kind === "client" ? "Client" : kind === "relay" ? "Relay" : "Domain",
             { t: "zugestellt", cls: "r" }, { t: "zurückgestellt", cls: "r" }, { t: "unzustellbar", cls: "r" },
             { t: "abgelehnt", cls: "r" }, { t: "gesamt", cls: "r" }],
           items.map((it) => h("tr", null,
-            h("td", { class: "wrap" }, h("span", { class: kind === "relay" ? "host" : "", text: nameOf(it) }),
+            h("td", { class: "wrap" }, hasAddresses(it) ? addrBtn(it, () => openAddresses(it.name, kind))
+              : h("span", { class: kind === "relay" ? "host" : "", text: nameOf(it) }),
               kind === "client" && it.sasl_user ? h("span", { class: "sub", text: `Login: ${it.sasl_user}` }) : null),
             ...SERIES.map((sr) => h("td", { class: "r", text: num(it[sr.key]) })),
             h("td", { class: "r", text: num(it.total) })))));
@@ -1175,16 +1230,19 @@
         const name = nameOf(it);
         const label = kind === "client" && it.sasl_user ? `${name} (Login ${it.sasl_user})` : name;
         const aria = `${label}: ${num(it.total)} gesamt, ` + SERIES.map((sr) => `${num(it[sr.key])} ${sr.label}`).join(", ");
-        const li = h("li", { tabindex: "0", "aria-label": aria },
-          h("span", { class: "name", title: label }, h("span", { class: kind === "relay" ? "mono" : "", text: name }),
+        const open = hasAddresses(it);
+        // ganze Zeile anklickbar; für Tastatur und Screenreader ist der Name eine Schaltfläche
+        const li = h("li", open ? { class: "clickable", onclick: () => openAddresses(it.name, kind) } : { tabindex: "0", "aria-label": aria },
+          h("span", { class: "name", title: label }, open ? addrBtn(it) : h("span", { class: kind === "relay" ? "mono" : "", text: name }),
             kind === "client" && it.sasl_user ? h("span", { class: "sub", text: `· ${it.sasl_user}` }) : null),
           h("span", { class: "total", text: num(it.total) }), bar);
         const show = (x, y) => tip.show(ttRows(label, SERIES.map((sr) => ({ key: sr.key, label: sr.label, value: it[sr.key] })), it.total), x, y);
         li.addEventListener("pointermove", (e) => show(e.clientX, e.clientY));
         li.addEventListener("pointerdown", (e) => show(e.clientX, e.clientY));
         li.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") tip.hide(); });
-        li.addEventListener("focus", () => { const r = li.getBoundingClientRect(); show(r.left + r.width * 0.5, r.bottom - 6); });
-        li.addEventListener("blur", () => tip.hide());
+        li.addEventListener("focusin", (e) => {
+          if (!e.target.matches(":focus-visible")) return; const r = li.getBoundingClientRect(); show(r.left + r.width * 0.5, r.bottom - 6); });
+        li.addEventListener("focusout", () => tip.hide());
         ul.appendChild(li);
       }
       card.appendChild(ul);

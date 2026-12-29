@@ -135,7 +135,8 @@ class TestSmtpd:
 class TestQmgrAndSmtp:
     def test_from(self):
         ev = parse_line(sys_line("qmgr", f"{QID}: from=<bob@Example.COM>, size=1234, nrcpt=1 (queue active)"), NOW)
-        assert ev == {"type": "from", "qid": QID, "sender_domain": "example.com", "size": 1234}
+        assert ev == {"type": "from", "qid": QID, "sender_domain": "example.com",
+                      "sender": "bob@example.com", "size": 1234}
 
     def test_from_empty_sender(self):
         ev = parse_line(sys_line("qmgr", f"{QID}: from=<>, size=2000, nrcpt=1 (queue active)"), NOW)
@@ -144,7 +145,8 @@ class TestQmgrAndSmtp:
     def test_qmgr_expired_line(self):
         ev = parse_line(sys_line("qmgr", f"{QID}: from=<a@B.c>, status=expired, returned to sender",
                                  "May  1 12:03:00"), NOW)
-        assert ev == {"type": "expired", "ts": utc_ts(2024, 5, 1, 12, 3, 0), "qid": QID, "sender_domain": "b.c"}
+        assert ev == {"type": "expired", "ts": utc_ts(2024, 5, 1, 12, 3, 0), "qid": QID, "sender_domain": "b.c",
+                      "sender": "a@b.c"}
 
     def test_removed(self):
         assert parse_line(sys_line("qmgr", f"{QID}: removed"), NOW) == {"type": "removed", "qid": QID}
@@ -158,7 +160,7 @@ class TestQmgrAndSmtp:
     def test_sent(self):
         ev = parse_line(to_line(), NOW)
         assert ev == {"type": "delivery", "ts": utc_ts(2024, 5, 1, 12, 0, 2), "qid": QID,
-                      "rcpt_domain": "gmail.com", "status": "sent", "dsn": "2.0.0", "delay": 0.62,
+                      "rcpt_domain": "gmail.com", "rcpt": "carol@gmail.com", "status": "sent", "dsn": "2.0.0", "delay": 0.62,
                       "detail": "250 2.0.0 OK 1714561202 abc - gsmtp", "relay_host": "mx1.example.net",
                       "relay_ip": "198.51.100.1", "relay_port": 25}
 
@@ -938,3 +940,81 @@ class TestRejectCounting:
         assert db.one("SELECT COUNT(*) c FROM deliveries")["c"] == 4 + 20
         ing.process([line(77, "May  1 13:00:02")], NOW)                    # neue Stunde
         assert db.one("SELECT 1 FROM agg_reject WHERE client='2001:db8::4d'")
+
+
+# ---------- Adressen je Domain (agg_addr) ----------
+def addrs(db):
+    return {(r["kind"], r["domain"], r["address"], r["relay_id"], r["status"]): r["count"]
+            for r in db.q("SELECT * FROM agg_addr")}
+
+
+class TestAddresses:
+    def test_counted_per_address(self, ing, db):
+        ing.process(flow(to="Carol@Gmail.com") + flow(qid="4Vq9XK3lZ7z1Bn2Q", to="carol@gmail.com") +
+                    flow(qid="4Vq9XK3lZ7z1Bn2R", to="dave@gmail.com", status="deferred", dsn="4.0.0"), NOW)
+        got = addrs(db)
+        assert got[("rcpt", "gmail.com", "carol@gmail.com", 1, "sent")] == 2
+        assert got[("rcpt", "gmail.com", "dave@gmail.com", 1, "deferred")] == 1
+        assert sum(n for k, n in got.items() if k[0] == "sender" and k[1] == "example.com") == 3
+
+    def test_bounce_sender_has_no_address(self, ing, db):
+        ing.process(flow(sender=""), NOW)
+        assert {k[0] for k in addrs(db)} == {"rcpt"}
+
+    def test_expired_counts_sender(self, ing, db):
+        ing.process([sys_line("qmgr", f"{QID}: from=<bob@example.com>, status=expired, returned to sender")], NOW)
+        assert addrs(db) == {("sender", "example.com", "bob@example.com", 0, "bounced"): 1}
+
+    def test_rejected_address_never_stored(self, ing, db):
+        ing.process([sys_line("smtpd", "NOQUEUE: reject: RCPT from unknown[192.0.2.99]: 554 5.7.1 "
+                              "<x@victim.org>: Relay access denied; from=<spam@evil.org> to=<x@victim.org> "
+                              "proto=ESMTP helo=<h>")], NOW)
+        assert db.one("SELECT COUNT(*) c FROM deliveries")["c"] == 1
+        assert addrs(db) == {}
+
+
+class TestAddressBackfill:
+    Q2, Q3 = "4Vq9XK3lZ7z1Bn2Q", "4Vq9XK3lZ7z1Bn2R"
+
+    def setup_logs(self, ing, db, tmp_path, monkeypatch):
+        """Alte Version hat rotiertes und aktuelles Log ausgewertet, dann kam eine Zeile dazu."""
+        import gzip
+        import os
+        import types
+        monkeypatch.setattr(logparse, "time", types.SimpleNamespace(
+            time=lambda: NOW, localtime=time.localtime, mktime=time.mktime))
+        old, cur, new = flow(), flow(qid=self.Q2, to="dave@gmail.com"), flow(qid=self.Q3, to="eve@gmail.com")
+        path, gz = tmp_path / "mail.log", tmp_path / "mail.log.20240501-120000.gz"
+        with gzip.open(gz, "wt") as f:
+            f.write("\n".join(old) + "\n")
+        done = "\n".join(cur) + "\n"
+        path.write_text(done + "\n".join(new) + "\n")
+        for p in (path, gz):
+            os.utime(p, (NOW, NOW))
+        ing.process(old + cur, NOW, pos=f"{path.stat().st_ino}:{len(done)}")
+        want = addrs(db)
+        db.x("DELETE FROM agg_addr")
+        return path, want
+
+    def test_matches_live_counting_and_runs_once(self, ing, db, tmp_path, monkeypatch):
+        path, want = self.setup_logs(ing, db, tmp_path, monkeypatch)
+        assert len(want) == 3
+        for _ in range(2):
+            logparse.backfill_addresses(db, str(path))
+            assert addrs(db) == want        # eve steht hinter log_pos: zählt erst der Tailer
+
+    def test_new_installation_leaves_counting_to_tailer(self, db, tmp_path):
+        path = tmp_path / "mail.log"
+        path.write_text("\n".join(flow()) + "\n")
+        logparse.backfill_addresses(db, str(path))
+        assert addrs(db) == {} and db.get("addr_backfill") == "1"
+
+    def test_broken_archive_and_stop(self, ing, db, tmp_path, monkeypatch):
+        path, want = self.setup_logs(ing, db, tmp_path, monkeypatch)
+        (tmp_path / "mail.log.0.gz").write_bytes(b"kaputt")
+        stop = threading.Event()
+        stop.set()
+        logparse.backfill_addresses(db, str(path), stop)
+        assert addrs(db) == {} and not db.get("addr_backfill")
+        logparse.backfill_addresses(db, str(path))
+        assert addrs(db) == want

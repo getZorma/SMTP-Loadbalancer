@@ -25,6 +25,7 @@ log = logging.getLogger("smtplb.web")
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 COOKIE = "smtplb_session"
 RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
+ADDRESS_ROWS = 500     # höchstens so viele Adressen je Domain in der Detailansicht
 MAX_BLOCK_SECONDS = 10 * 366 * 86400
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._@+-]{0,63}$")
 INT_SETTINGS = {
@@ -450,6 +451,40 @@ def create_app(cfg, db, core) -> FastAPI:
             if relay is None else [],
             "relays": per_relay,
         }
+
+    @app.get("/api/stats/addresses")
+    def stats_addresses(domain: str, kind: str, range: str = "24h", relay: int | None = None,
+                        who: str = Depends(user)):
+        """Die einzelnen Adressen einer Domain aus /api/stats (gleicher Zeitraum, gleiche Zählweise)."""
+        check_relay_param(relay)
+        span = RANGES.get(range)
+        if not span:
+            raise HTTPException(400, "Zeitraum ungültig")
+        if kind not in ("sender", "rcpt"):
+            raise HTTPException(400, "Art ungültig (erlaubt: sender, rcpt)")
+        if not domain or len(domain) > 255:
+            raise HTTPException(400, "Domain ungültig")
+        starts, end, _ = buckets(span)
+        since = starts[0]
+        only, rel = ("", []) if relay is None else (" AND relay_id=?", [relay])
+        # je Stunde ein gezielter Zugriff über den Primärschlüssel statt die ganze Tabelle zu lesen
+        rows = db.q(
+            "WITH RECURSIVE h(hour) AS (SELECT ? UNION ALL SELECT hour+3600 FROM h WHERE hour+3600<?) "
+            "SELECT address AS name, "
+            "SUM(CASE WHEN status='sent' THEN count ELSE 0 END) sent, "
+            "SUM(CASE WHEN status='deferred' THEN count ELSE 0 END) deferred, "
+            "SUM(CASE WHEN status='bounced' THEN count ELSE 0 END) bounced, "
+            "SUM(count) total, COUNT(*) OVER () addresses, SUM(SUM(count)) OVER () known "
+            "FROM h CROSS JOIN agg_addr a ON a.hour=h.hour AND a.kind=? AND a.domain=?" + only +
+            " GROUP BY address ORDER BY total DESC, address LIMIT ?",
+            [-(-since // 3600) * 3600, end, kind, domain, *rel, ADDRESS_ROWS])
+        total = db.one(f"SELECT COALESCE(SUM(count),0) c FROM agg_hour WHERE hour>=? AND {kind}_domain=?" + only,
+                       [since, domain, *rel])["c"]
+        return {"range": range, "kind": kind, "domain": domain, "total": total,
+                "addresses": rows[0]["addresses"] if rows else 0,
+                # vor dem Update auf 1.4 gezählt, Adresse nicht mehr im Log
+                "unknown": max(0, total - (rows[0]["known"] if rows else 0)),
+                "items": [{k: r[k] for k in ("name", "sent", "deferred", "bounced", "total")} for r in rows]}
 
     @app.get("/api/deliveries")
     def deliveries(status: str = "", q: str = "", relay: int | None = None, limit: int = 200,

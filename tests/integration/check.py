@@ -281,6 +281,10 @@ def main():
     check(senders.get("absender-test.example") == 41 and senders.get("(bounce)") == 1,
           f"stats senders: {senders}")
     check(rcpts.get("empfaenger-test.example") == 42, f"stats recipients: {rcpts}")
+    for kind, dom, want in (("rcpt", "empfaenger-test.example", 42), ("sender", "absender-test.example", 41)):
+        a = api("GET", f"/api/stats/addresses?range=24h&kind={kind}&domain={dom}")
+        check(sum(i["sent"] for i in a["items"]) == want and a["unknown"] == 0
+              and all(i["name"].endswith("@" + dom) for i in a["items"]), f"Adressen zu {dom}: {a['total']} Vorgänge, {a['addresses']} Adressen, {a['unknown']} unbekannt")
     check(all(per_relay.get(rb[p]["label"], 0) == dist[p] + pre[p] for p in PORTS), f"stats relays: {per_relay}")
     check(s["totals"]["sent"] == 42, f"stats totals: {s['totals']}")
     clients = {(x["name"], x["sasl_user"]): x["sent"] for x in s["clients"]}
