@@ -75,6 +75,7 @@
     trash: ["M4 7h16", "M10 11v6M14 11v6", "M6 7l1 13h10l1-13", "M9 7V4h6v3"],
     key: ["c:8,15,4", "m11 12 9-9", "m16.5 6.5 2.5 2.5"],
     info: ["c:12,12,9", "M12 11v5.5", "M12 7.8v.1"],
+    history: ["M4 12a8 8 0 1 0 2.4-5.7", "M4 4.5v5h5", "M12 8v4.2l2.8 1.8"],
     copy: ["r:9,9,11,11,2", "M5 15V6a2 2 0 0 1 2-2h8"],
     wand: ["M4 20 14 10", "M16 3v3M16 12v3M11.5 7.5h-3M23.5 7.5h-3M19.2 4.3l-1.5 1.5M19.2 10.7l-1.5-1.5"],
     table: ["r:3,4,18,16,2", "M3 10h18M3 15h18M9 10v10"],
@@ -471,7 +472,7 @@
 
   const VIEWS = {};
   const VIEW_TITLES = {
-    uebersicht: "Übersicht", statistik: "Statistik", zustellungen: "Zustellungen", abgelehnt: "Abgelehnt",
+    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", abgelehnt: "Abgelehnt",
     warteschlange: "Warteschlange", einstellungen: "Einstellungen", protokoll: "Protokoll",
   };
 
@@ -835,6 +836,10 @@
       else if (r.in_use && r.active_since) meta.push(h("span", { title: fmtFull(r.active_since), text: `benutzt seit ${fmtWhen(r.active_since)}` }));
       if (r.state === "standby") meta.push(h("span", { text: "bereit, übernimmt bei Ausfall" }));
       if (r.public_ip) meta.push(h("span", null, "Versand-IP ", h("span", { class: "mono", text: r.public_ip })));
+      if (r.warmup && r.in_use) {
+        meta.push(h("span", { class: "tag", title: r.warmup.full ? `volle Last ab ${fmtFull(r.warmup.full)}` : null,
+          text: `fährt hoch: ${r.warmup.percent} %` }));
+      } else if (r.warmup) meta.push(h("span", { text: "fährt beim nächsten Einsatz langsam hoch" }));
       if (r.size_limit) meta.push(h("span", { title: "Vom Relay per EHLO (SIZE) angekündigte Höchstgröße", text: `max. ${fmtBytes(r.size_limit)} je Mail` }));
 
       const parts = [
@@ -874,7 +879,8 @@
       } else if (listed.length) {
         bl.push(h("div", { class: "chips" },
           h("span", { class: "badge crit badge-sm" }, icon("warn"), `gelistet (${listed.length})`),
-          listed.map((z) => h("span", { class: "chip", text: z }))));
+          listed.map((z) => h("span", { class: "chip", text: z }))),
+        h("p", { class: "note" }, goLink(`#/historie?relay=${r.id}`, "Verursacher ansehen")));
       } else {
         bl.push(h("span", { class: "badge good badge-sm" }, icon("ok"), "nicht gelistet"));
       }
@@ -2395,6 +2401,8 @@
       ap.inp.addEventListener("input", updCalc);
       updCalc();
       refreshCalc = updCalc;
+      const wu = numField("warmup_days", "Schonend hochfahren", "Tage", 0, 30,
+        "Ein wieder freigegebenes Relay bekommt erst 10 %, dann 25, 50 und 75 % der normalen Last, bis es nach dieser Zeit voll mitläuft. 0 = sofort volle Last.");
       const hi = numField("health_interval", "Erreichbarkeit prüfen alle", "Sekunden", 10, 3600,
         "SMTP-Verbindung mit Banner und EHLO. Nach 2 Fehlschlägen in Folge gilt ein Relay als nicht erreichbar, nach 2 Erfolgen wieder als erreichbar.");
       const en = checkField("dnsbl_enabled", "Blacklist-Prüfung einschalten", "Die öffentlichen IPs der Relays werden regelmäßig bei DNS-Blacklists abgefragt.");
@@ -2444,7 +2452,7 @@
 
       const form = h("form", { class: "card-body", novalidate: true },
         h("div", { class: "fieldset", role: "group", "aria-label": "Verteilung" }, h("h2", { class: "legend-title", text: "Verteilung" }),
-          h("div", { class: "form-grid" }, ap.el, hi.el)),
+          h("div", { class: "form-grid" }, ap.el, wu.el, hi.el)),
         h("div", { class: "fieldset", role: "group", "aria-label": "Blacklist-Prüfung (DNSBL)" }, h("h2", { class: "legend-title", text: "Blacklist-Prüfung (DNSBL)" }),
           h("div", { class: "form-grid" },
             h("div", { class: "span-all" }, en.el), h("div", { class: "span-all" }, ab.el), th.el, iv.el,
@@ -2481,7 +2489,7 @@
       /** nur geänderte Werte (Zahlen noch ungeprüft); Unsinn in ausgegrauten Feldern zählt nicht */
       function changes() {
         const body = {};
-        for (const f of [ap, hi, th, iv, rd, dd]) {
+        for (const f of [ap, wu, hi, th, iv, rd, dd]) {
           if (f.inp.value !== String(st[f.inp.name] ?? "") && !(f.inp.disabled && badNum(f))) body[f.inp.name] = Number(f.inp.value);
         }
         for (const f of [en, ab]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
@@ -2498,7 +2506,7 @@
         e.preventDefault();
         err.clear();
         const body = changes();
-        const bad = [ap, hi, th, iv, rd, dd].find((f) => f.inp.name in body && badNum(f));
+        const bad = [ap, wu, hi, th, iv, rd, dd].find((f) => f.inp.name in body && badNum(f));
         if (bad) return err.show(`${bad.el.querySelector("span").textContent}: erlaubt ist ${bad.inp.min} bis ${bad.inp.max}.`, bad.inp);
         if (!Object.keys(body).length) { toast("info", "Keine Änderungen", "Es wurde nichts geändert."); return; }
         const ex = await saving(form, saveBtn, async () => {
@@ -2527,7 +2535,7 @@
       const msg = h("p", { class: "form-error", role: "alert", hidden: true });
       const form = h("form", { class: "card-body", novalidate: true },
         h("label", { class: "field" }, h("span", { text: "Domains" }), area,
-          h("span", { class: "hint", text: "Eine Domain pro Zeile. Es zählt die genaue Domain, Subdomains bitte einzeln eintragen. In der Statistik geht es auch per Klick auf eine Domain." })),
+          h("span", { class: "hint", text: "Eine Domain pro Zeile. example.com blendet genau diese Domain aus, *.example.com alle ihre Subdomains. In der Statistik geht es auch per Klick auf eine Domain." })),
         msg, h("div", { class: "form-actions" }, saveBtn));
       const err = formError("networkbox", form, msg);
       /** nur die Änderung: was inzwischen anderswo hinzukam, bleibt erhalten */
@@ -2718,6 +2726,134 @@
   };
 
   // ====================================================================================
+  // Ansicht: Relay-Historie
+  // ====================================================================================
+  const LANES = [["active", "aktiv"], ["listed", "gelistet"], ["blocked", "gesperrt"], ["down", "nicht erreichbar"]];
+  const fmtSpan = (sec) => (sec < 3600 ? `${Math.max(1, Math.round(sec / 60))} Min.` : sec < 172800 ? `${NF1.format(sec / 3600)} Std.` : `${NF1.format(sec / 86400)} Tage`);
+
+  VIEWS.historie = (main, params, ctx) => {
+    const ranges = RANGES.filter((r) => r[0] !== "24h");
+    let range = ranges.some((r) => r[0] === params.get("range")) ? params.get("range") : "30d";
+    let openRelay = isId(params.get("relay")) ? params.get("relay") : null;
+    const content = h("div", null, loading());
+    main.append(pageHead("Relay-Historie", "Wann welches Relay aktiv, gesperrt, nicht erreichbar oder auf einer Blacklist war"),
+      h("div", { class: "toolbar" }, segmented(ranges, range, (v) => { range = v; setParams(new URLSearchParams({ range })); load(); }, "Zeitraum")), content);
+
+    let seq = 0;
+    async function load() {
+      const my = ++seq;
+      try {
+        const d = await api("GET", `/api/history?range=${range}`);
+        if (!ctx.alive || my !== seq) return;
+        render(d);
+        if (openRelay) {
+          const r = d.relays.find((x) => String(x.id) === openRelay);
+          openRelay = null;
+          if (r) {
+            // laufende Listung: der Zeitraum vor ihrem Beginn, sonst die letzten 24 Stunden
+            const cur = r.items.filter((it) => it.kind === "listed" && !it.end).map((it) => it.start);
+            openCulprits(ctx, r, cur.length ? Math.min(...cur) : null);
+          }
+        }
+      } catch (e) {
+        if (ctx.alive && my === seq && e.status !== 401) setKids(content, errorBox(e, load));
+      }
+    }
+
+    function render(d) {
+      tip.hide();
+      if (!d.relays.length) { setKids(content, h("div", { class: "card" }, empty("history", "Noch keine Relays", "Lege unter Einstellungen das erste Relay an."))); return; }
+      const span = d.until - d.since;
+      const pos = (t) => `${((Math.min(Math.max(t, d.since), d.until) - d.since) / span) * 100}%`;
+      setKids(content, d.relays.map((r) => {
+        const lane = ([kind, label]) => {
+          const track = h("div", { class: "hist-track" });
+          for (const it of r.items.filter((x) => x.kind === kind)) {
+            const bar = h("i", { class: `hist-bar hist-${kind}` });
+            bar.style.left = pos(it.start);
+            bar.style.width = `${((Math.min(it.end || d.until, d.until) - Math.max(it.start, d.since)) / span) * 100}%`;
+            const rows = [h("div", { class: "tt-title", text: it.detail ? `${label}: ${it.detail}` : label }),
+              h("div", { class: "tt-row" }, h("span", { text: `${fmtWhen(it.start)} – ${it.end ? fmtWhen(it.end) : "jetzt"} (${fmtSpan((it.end || d.until) - it.start)})` }))];
+            bar.addEventListener("pointermove", (e) => tip.show(rows, e.clientX, e.clientY));
+            bar.addEventListener("pointerdown", (e) => tip.show(rows, e.clientX, e.clientY));
+            bar.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") tip.hide(); });
+            track.appendChild(bar);
+          }
+          const sec = r.seconds[kind];
+          return h("div", { class: "hist-lane" }, h("span", { class: "hist-lbl", text: label }), track,
+            h("span", { class: "hist-sum", text: sec ? fmtSpan(sec) : "–" }));
+        };
+        const ticks = h("div", { class: "hist-axis", "aria-hidden": "true" }, [0, 0.25, 0.5, 0.75].map((f) => {
+          const el = h("span", { text: fmtDate(d.since + span * f) });
+          el.style.left = `${f * 100}%`;
+          return el;
+        }));
+        const listings = r.items.filter((x) => x.kind === "listed").reverse();
+        const late = r.first && r.first > d.since + 3600;
+        return h("section", { class: "card hist-card", "aria-label": r.label },
+          h("div", { class: "card-head" },
+            h("div", null, h("h2", { text: r.label }), h("span", { class: "muted", text: r.listings
+              ? `${r.listings} ${r.listings === 1 ? "neue Listung" : "neue Listungen"} im Zeitraum` : "keine neue Listung im Zeitraum" })),
+            h("button", { type: "button", class: "btn btn-sm", onclick: () => openCulprits(ctx, r, null) }, icon("search"), "Letzte 24 Stunden analysieren")),
+          h("div", { class: "card-body" }, LANES.map(lane), h("div", { class: "hist-lane" }, h("span"), ticks, h("span")),
+            late ? h("p", { class: "hint", text: `Aufgezeichnet seit ${fmtWhen(r.first)}.` }) : null),
+          listings.length ? h("div", { class: "table-scroll" }, tableEl(["Blacklist", "Von", "Bis", { t: "Dauer", cls: "r" }, { t: "", cls: "r" }],
+            listings.map((it) => h("tr", null, h("td", { class: "wrap", text: it.detail }), h("td", { class: "nowrap", text: fmtWhen(it.start) }),
+              h("td", { class: "nowrap" }, it.end ? fmtWhen(it.end) : h("span", { class: "badge crit badge-sm" }, icon("warn"), "dauert an")),
+              h("td", { class: "r nowrap", text: fmtSpan((it.end || d.until) - it.start) }),
+              h("td", { class: "r nowrap" }, h("button", { type: "button", class: "btn btn-sm", onclick: () => openCulprits(ctx, r, it.start) }, "Verursacher")))))) : null);
+      }));
+    }
+    load();
+  };
+
+  const FLAGS = { spike: ["warn", "Anstieg"], new: ["info", "neu"], bounces: ["xc", "viele Fehler"] };
+
+  /** Wer hat vor `until` (Beginn einer Listung; null = jetzt) am auffälligsten über das Relay verschickt? */
+  function openCulprits(ctx, relay, until) {
+    tip.hide();
+    let hours = "24", seq = 0;
+    const box = h("div", { class: "addr-box" }, loading());
+    const sub = until ? `Vor der Listung am ${fmtWhen(until)}` : "Bis jetzt";
+    const dlg = openInfo({ title: `Verursacher: ${relay.label}`, sub, body: h("div", { class: "culprits" },
+      segmented([["6", "6 Stunden"], ["24", "24 Stunden"], ["72", "3 Tage"]], hours, (v) => { hours = v; load(); }, "Zeitraum davor"), box) });
+    ctx.onCleanup(() => dlg.close());
+
+    function table(title, rows, first, nameOf) {
+      if (!rows.length) return null;
+      return [h("h3", { class: "culprit-title", text: title }), h("div", { class: "table-scroll" }, tableEl(
+        [first, { t: "Mails", cls: "r" }, { t: "Anteil", cls: "r" }, { t: "üblich", cls: "r" }, { t: "Fehler", cls: "r" }, "Auffällig"],
+        rows.map((r) => h("tr", null, h("td", { class: "wrap" }, nameOf(r)), h("td", { class: "r", text: num(r.total) }),
+          h("td", { class: "r nowrap", text: fmtPct(r.share) }), h("td", { class: "r", text: r.usual ? num(Math.round(r.usual)) : "–" }),
+          h("td", { class: "r", text: num(r.bounced) }),
+          h("td", { class: "nowrap" }, r.flags.length ? r.flags.map((f) => [h("span", { class: `badge badge-sm ${f === "new" ? "neutral" : "warn"}` },
+            icon(FLAGS[f][0]), f === "spike" ? `${NF1.format(r.factor)}-fach` : FLAGS[f][1]), " "]) : h("span", { class: "faint", text: "–" }))))))];
+    }
+    async function load() {
+      const my = ++seq;
+      setKids(box, loading());
+      try {
+        const q = new URLSearchParams({ relay: relay.id, hours });
+        if (until) q.set("until", until);
+        const d = await api("GET", `/api/culprits?${q}`);
+        if (!dlg.isConnected || my !== seq) return;
+        if (!d.total) { setKids(box, empty("info", "Keine Mails", "In diesem Zeitraum ging nichts über dieses Relay.")); return; }
+        setKids(box,
+          table("Absenderadressen", d.addresses, "Adresse", (r) => r.name),
+          table("Absenderdomains", d.domains, "Domain", (r) => r.name),
+          table("Clients und Logins", d.clients, "Client", (r) => [r.name || "unbekannt", r.sasl_user ? h("span", { class: "sub", text: `Login: ${r.sasl_user}` }) : null]),
+          h("p", { class: "muted addr-note", text: `${num(d.total)} Mails von ${fmtWhen(d.since)} bis ${fmtWhen(d.until)}. Sortiert nach Auffälligkeit: Menge, Anstieg gegenüber dem Üblichen und Fehlerquote. `
+            + (d.has_base ? `„Üblich“ ist der Durchschnitt gleich langer Zeiträume in den ${d.base_days} Tagen davor, über alle Relays. ` : "Für einen Vergleich mit dem Üblichen gibt es noch zu wenig ältere Daten. ")
+            + (d.clients_known ? "" : "Clients und Logins sind für diesen Zeitraum nicht mehr gespeichert. ")
+            + "Das ist ein Hinweis, kein Beweis: Blacklists nennen den Auslöser nicht." }));
+      } catch (e) {
+        if (dlg.isConnected && my === seq && e.status !== 401) setKids(box, errorBox(e, load));
+      }
+    }
+    load();
+  }
+
+  // ====================================================================================
   // Ansicht: Protokoll
   // ====================================================================================
   VIEWS.protokoll = (main, params, ctx) => {
@@ -2747,7 +2883,7 @@
 
     const ACT = {
       "gesperrt": "lock", "freigegeben": "unlock", "nicht erreichbar": "warn", "wieder erreichbar": "ok",
-      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause",
+      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "hochgefahren": "ok",
       "Benachrichtigung verschickt": "mail", "Testmail verschickt": "mail",
     };
     function render() {

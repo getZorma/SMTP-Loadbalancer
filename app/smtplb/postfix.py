@@ -1,6 +1,7 @@
 """Postfix: Konfiguration erzeugen, starten, neu laden, Queue abfragen."""
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -123,8 +124,13 @@ def render_main_cf(cfg, relays: list[dict], relay_tls: str = "may") -> str:
     entscheidet selector.plan – auch ein gesperrtes, wenn sonst keines erreichbar ist."""
     active = [r for r in relays if r["active"]]
     standby = [r for r in relays if not r["active"] and not r["blocked"] and r["healthy"]]
+    standby.sort(key=lambda r: bool(r.get("warm")))     # geschonte Relays zuletzt
     if active:
-        transport = "randmap:{" + ", ".join("smtp:" + nexthop(r) for r in active) + "}"
+        # randmap wählt jeden Eintrag gleich oft: Gewichte (Hochfahren) durch mehrfache Einträge
+        w = [r.get("weight", 100) for r in active]
+        g = math.gcd(*w)
+        transport = "randmap:{" + ", ".join("smtp:" + nexthop(r) for r, x in zip(active, w)
+                                            for _ in range(x // g)) + "}"
     else:
         transport = "static:{retry:4.3.0 Kein Relay verfuegbar}"
     fallback = ", ".join(nexthop(r) for r in standby + active) if active else ""

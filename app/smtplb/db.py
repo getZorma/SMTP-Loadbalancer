@@ -32,6 +32,12 @@ CREATE TABLE IF NOT EXISTS relays (
   size_limit INTEGER NOT NULL DEFAULT 0,
   UNIQUE(host, port)
 );
+-- Zeiträume je Relay (kind: active, blocked, down, listed); end NULL = dauert an
+CREATE TABLE IF NOT EXISTS relay_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, relay_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '', start INTEGER NOT NULL, end INTEGER);
+CREATE INDEX IF NOT EXISTS relay_history_relay ON relay_history(relay_id, start);
+CREATE INDEX IF NOT EXISTS relay_history_open ON relay_history(relay_id) WHERE end IS NULL;
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, expires INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT 0);
@@ -87,6 +93,7 @@ DEFAULT_SETTINGS = {
     "detail_retention_days": "14",
     "relay_tls": "may",
     "notify_email": "",
+    "warmup_days": "3",           # so lange fährt ein freigegebenes Relay hoch (0 = sofort volle Last)
     "networkbox_domains": "",      # in den Domain-Ranglisten der Statistik ausgeblendet
 }
 
@@ -94,6 +101,8 @@ DEFAULT_SETTINGS = {
 MIGRATIONS = [
     ("relays", "dnsbl_ignore", "TEXT NOT NULL DEFAULT '[]'"),
     ("relays", "size_limit", "INTEGER NOT NULL DEFAULT 0"),
+    # schonendes Hochfahren: 0 = aus, -1 = beginnt, sobald das Relay aktiv wird, sonst Beginn
+    ("relays", "warm", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "created", "INTEGER NOT NULL DEFAULT 0"),
     ("queue_meta", "counted", "INTEGER NOT NULL DEFAULT 0"),
     ("queue_meta", "sender", "TEXT NOT NULL DEFAULT ''"),
@@ -127,6 +136,8 @@ class DB:
         self.conn.executescript(INDEXES)
         from .logparse import backfill_rejections
         backfill_rejections(self)
+        from .history import backfill
+        backfill(self)
         for k, v in DEFAULT_SETTINGS.items():
             self.conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
         if path != ":memory:":

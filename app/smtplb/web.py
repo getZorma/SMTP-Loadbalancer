@@ -14,12 +14,12 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth, dnsbl, dovecot, notify, settings
+from . import __version__, auth, dnsbl, dovecot, history, notify, settings
 from .logparse import CLIENT_BUCKETS, DOMAIN_RE, REASONS, SERVICES
 from .config import parse_ip, valid_host
 from .core import label
 from .postfix import TLS_LEVELS, size_limit
-from .selector import notice_of, state_of, target_count
+from .selector import notice_of, state_of, target_count, warm_step
 
 log = logging.getLogger("smtplb.web")
 
@@ -32,7 +32,7 @@ USER_RE = re.compile(r"^[a-z0-9][a-z0-9._@+-]{0,63}$")
 INT_SETTINGS = {
     "active_percent": (1, 100), "health_interval": (10, 3600), "dnsbl_enabled": (0, 1),
     "dnsbl_auto_block": (0, 1), "dnsbl_interval_min": (5, 1440), "dnsbl_threshold": (1, 20),
-    "retention_days": (1, 3650), "detail_retention_days": (1, 365),
+    "warmup_days": (0, 30), "retention_days": (1, 3650), "detail_retention_days": (1, 365),
 }
 CHOICE_SETTINGS = {"relay_tls": tuple(TLS_LEVELS)}
 MAX_BODY = 64 * 1024
@@ -99,11 +99,24 @@ def parse_domains(value) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ValueError("Domains: Liste von Texten erwartet")
     out = [v.strip().lower().removeprefix("@").strip(".") for v in value]
-    bad = [v for v, d in zip(value, out) if not DOMAIN_RE.fullmatch(d)]
+    bad = [v for v, d in zip(value, out) if not DOMAIN_RE.fullmatch(d.removeprefix("*."))]
     if bad:
         raise ValueError("Ungültige Domain: " + ", ".join(b[:80] for b in bad[:5])
                          + (f" und {len(bad) - 5} weitere" if len(bad) > 5 else ""))
     return list(dict.fromkeys(out))
+
+
+def domain_matcher(entries):
+    """„example.com“ trifft genau diese Domain, „*.example.com“ alle Subdomains (nicht die Domain selbst)."""
+    exact = {e for e in entries if not e.startswith("*.")}
+    wild = {e[2:] for e in entries if e.startswith("*.")}
+
+    def match(domain: str) -> bool:
+        if domain in exact:
+            return True
+        parts = domain.split(".") if wild else ()
+        return any(".".join(parts[i:]) in wild for i in range(1, len(parts)))
+    return match
 
 
 def versioned_index() -> str:
@@ -247,6 +260,7 @@ def create_app(cfg, db, core) -> FastAPI:
     def overview(who: str = Depends(user)):
         now = int(time.time())
         relays = db.relays()
+        warm_days = db.get_int("warmup_days", 3)
         counts = {}
         for win, key in ((3600, "h1"), (86400, "h24")):
             # INDEXED BY: der Planer wählt sonst einen Scan über deliveries_relay (Sekunden bei
@@ -277,6 +291,10 @@ def create_app(cfg, db, core) -> FastAPI:
                 "share_h1": (c.get("h1", {}).get("sent", 0) / total["h1"]) if total["h1"] else 0,
                 "share_h24": (c.get("h24", {}).get("sent", 0) / total["h24"]) if total["h24"] else 0,
                 "last_error": dict(last_err) if last_err else None,
+                # schonendes Hochfahren: Prozent der normalen Last, None = nicht im Hochfahren
+                "warmup": {"percent": warm_step(r, warm_days, now)[0], "next": warm_step(r, warm_days, now)[1],
+                           "full": r["warm"] + warm_days * 86400 if r["warm"] > 0 else None}
+                if r["warm"] and warm_days > 0 else None,
             })
         # genaue Zahl (Detailzeilen sind je Client und Stunde begrenzt); dieselben 24 Stunden-Buckets
         # wie /api/rejections?range=24h
@@ -441,15 +459,19 @@ def create_app(cfg, db, core) -> FastAPI:
             if i >= 0 and row["status"] in per_bucket[starts[i]]:
                 per_bucket[starts[i]][row["status"]] += row["c"]
 
-        networkbox = json.dumps(db.get("networkbox_domains").split())
+        listed = db.get("networkbox_domains").split()
+        match = domain_matcher(listed)
+        boxed = {col: json.dumps([r["n"] for r in db.q(
+            f"SELECT DISTINCT {col} n FROM agg_hour WHERE {where}", args) if match(r["n"])]) if listed else "[]"
+                 for col in ("sender_domain", "rcpt_domain")}
 
         def domains(col):
             """Rangliste ohne NetworkBox Domains (vor dem LIMIT, damit andere nachrücken)"""
-            return top(col, w=f"{where} AND {col} NOT IN (SELECT value FROM json_each(?))", a=[*args, networkbox])
+            return top(col, w=f"{where} AND {col} NOT IN (SELECT value FROM json_each(?))", a=[*args, boxed[col]])
 
         def hidden(col):
             return dict(db.one(f"SELECT COUNT(DISTINCT {col}) domains, COALESCE(SUM(count),0) total FROM agg_hour "
-                               f"WHERE {where} AND {col} IN (SELECT value FROM json_each(?))", [*args, networkbox]))
+                               f"WHERE {where} AND {col} IN (SELECT value FROM json_each(?))", [*args, boxed[col]]))
 
         def top(col, table="agg_hour", w=where, a=args, extra=""):
             return [dict(r) for r in db.q(
@@ -475,7 +497,7 @@ def create_app(cfg, db, core) -> FastAPI:
             "timeline": [per_bucket[s] for s in starts], "totals": totals,
             "senders": domains("sender_domain"), "recipients": domains("rcpt_domain"),
             # ausgeblendet, in timeline und totals aber mitgezählt
-            "networkbox": {"listed": len(json.loads(networkbox)),
+            "networkbox": {"listed": len(listed),
                            "senders": hidden("sender_domain"), "recipients": hidden("rcpt_domain")},
             "clients": top("client", "agg_client", "hour>=?", [since], ", sasl_user")
             if relay is None else [],
@@ -542,6 +564,26 @@ def create_app(cfg, db, core) -> FastAPI:
         return {"items": [dict(r, relay=names.get(r["relay_id"], "") if r["relay_id"] else "")
                           for r in rows],
                 "detail_retention_days": db.get_int("detail_retention_days", 14)}
+
+    # ---------- Relay-Historie, Verursacher ----------
+    @app.get("/api/history")
+    def relay_history(range: str = "30d", who: str = Depends(user)):
+        if range not in RANGES:
+            raise HTTPException(400, "Zeitraum ungültig")
+        now = int(time.time())
+        since = now - RANGES[range]
+        return {"range": range, "since": since, "until": now, "relays": history.timeline(db, since, now)}
+
+    @app.get("/api/culprits")
+    def culprits(relay: int, until: int | None = None, hours: int = 24, who: str = Depends(user)):
+        """Wer hat vor `until` (z. B. Beginn einer Listung) am auffälligsten über das Relay verschickt?"""
+        check_relay_param(relay)
+        r = relay_or_404(relay)
+        now = int(time.time())
+        until = now if until is None else until
+        if not 1 <= hours <= 168 or not 0 < until <= now + 3600:
+            raise HTTPException(400, "Zeitraum ungültig")
+        return {"relay": relay, "label": label(r), "hours": hours, **history.culprits(db, relay, until, hours)}
 
     # ---------- Abgelehnte Einlieferungen ----------
     @app.get("/api/rejections")

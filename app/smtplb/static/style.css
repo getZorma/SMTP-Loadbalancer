@@ -764,3 +764,26 @@ table.tbl-rej { table-layout: fixed; min-width: 960px; }
   .tbl-rej td.reply { order: 6; grid-column: 1 / -1; }
   .tbl-rej td.no-domain { display: none; }
 }
+
+/* ---------- Relay-Historie ---------- */
+.hist-card { margin-bottom: 1rem; }
+.hist-lane { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) 5rem; gap: 0.75rem; align-items: center; min-height: 1.75rem; font-size: 13px; }
+.hist-lbl { color: var(--text-2); }
+.hist-sum { text-align: right; font-variant-numeric: tabular-nums; }
+.hist-track { position: relative; height: 14px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
+.hist-bar { position: absolute; top: 0; bottom: 0; min-width: 3px; }
+.hist-bar:hover { filter: brightness(1.12); }
+.hist-active { background: var(--good); }
+.hist-listed { background: var(--crit); box-shadow: inset 1px 0 0 var(--surface); }
+.hist-blocked { background: var(--neutral); }
+.hist-down { background: var(--serious); }
+.hist-axis { position: relative; height: 1.2rem; font-size: 11.5px; color: var(--text-3); }
+.hist-axis span { position: absolute; }
+.culprits { display: flex; flex-direction: column; gap: 0.9rem; min-width: 0; }
+.culprits .addr-box .table-scroll { max-height: 32vh; }
+.culprit-title { font-size: 13.5px; margin: 0.9rem 0 0.4rem; }
+.culprit-title:first-child { margin-top: 0; }
+@media (max-width: 640px) {
+  .hist-lane { grid-template-columns: 5.2rem minmax(0, 1fr) 4rem; gap: 0.5rem; font-size: 12px; }
+}
+.culprits .seg { align-self: flex-start; }

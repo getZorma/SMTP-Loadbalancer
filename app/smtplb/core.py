@@ -5,8 +5,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 
-from . import dnsbl, health
-from .selector import plan
+from . import dnsbl, health, history
+from .selector import plan, warm_step
 
 log = logging.getLogger("smtplb.core")
 
@@ -49,7 +49,21 @@ class Core:
                 elif r["id"] not in want and r["active"]:
                     self.db.x("UPDATE relays SET active=0, active_since=NULL WHERE id=?", (r["id"],))
                     self.db.audit("system", "deaktiviert", label(r))
-            self.postfix.apply(self.db.relays(), relay_tls=self.db.get("relay_tls", "may"))
+            days = self.db.get_int("warmup_days", 3)
+            relays = self.db.relays()
+            for r in relays:
+                if r["warm"] < 0 and r["active"] and days > 0:
+                    r["warm"] = now
+                    self.db.x("UPDATE relays SET warm=? WHERE id=?", (now, r["id"]))
+                    self.db.audit("system", "fährt hoch", f"{label(r)}: volle Last in {days} Tag{'en' if days > 1 else ''}")
+                r["weight"], _ = warm_step(r, days, now)
+                if r["warm"] and r["weight"] == 100:
+                    if days > 0:
+                        self.db.audit("system", "hochgefahren", f"{label(r)}: wieder volle Last")
+                    r["warm"] = 0
+                    self.db.x("UPDATE relays SET warm=0 WHERE id=?", (r["id"],))
+            history.sync(self.db, now)
+            self.postfix.apply(relays, relay_tls=self.db.get("relay_tls", "may"))
 
     def _still_listed(self, r) -> bool:
         """Würde die Blacklist-Automatik dieses Relay jetzt sperren (gespeicherte Listung)?"""
@@ -90,7 +104,7 @@ class Core:
 
     def _unblock(self, r, actor, why=""):
         self.db.x("UPDATE relays SET blocked=0, block_reason='', block_until=NULL, block_auto=0, "
-                  "block_ts=NULL WHERE id=?", (r["id"],))
+                  "block_ts=NULL, warm=-1 WHERE id=?", (r["id"],))
         self.db.audit(actor, "freigegeben", label(r) + (f": {why}" if why else ""))
 
     def _relay(self, relay_id):
@@ -154,6 +168,13 @@ class Core:
                 self.reconcile()
 
     def check_dnsbl(self):
+        try:
+            self._check_dnsbl()
+        finally:
+            with self.lock:
+                history.sync(self.db)
+
+    def _check_dnsbl(self):
         enabled = bool(self.db.get_int("dnsbl_enabled", 1))
         auto = bool(self.db.get_int("dnsbl_auto_block", 1))
         zones = dnsbl.zones_from_settings(self.db) if enabled else []
@@ -255,6 +276,7 @@ class Core:
                 self.db.x("DELETE FROM agg_reject WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM deliveries WHERE ts < ?", (now - detail,))
                 self.db.x("DELETE FROM queue_meta WHERE ts < ?", (now - 8 * 86400,))
+                self.db.x("DELETE FROM relay_history WHERE end < ?", (now - 400 * 86400,))
                 self.db.x("DELETE FROM audit WHERE ts < ?", (now - 365 * 86400,))
                 self.db.x("DELETE FROM sessions WHERE expires < ?", (now,))
                 self.postfix.rotate_log()
