@@ -1491,7 +1491,7 @@ class TestServerSettings:
 
 # ---------- Abgelehnte Einlieferungen ----------
 class TestRejections:
-    REASONS = {"not_whitelisted", "auth_failed", "auth_required", "tls_required", "too_large", "invalid_address",
+    REASONS = {"not_whitelisted", "auth_failed", "auth_required", "tls_required", "too_large", "invalid_address", "sender_blocked",
                "rate_limited", "other"}
     NOW = calendar.timegm((2024, 5, 15, 12, 30, 0))
 

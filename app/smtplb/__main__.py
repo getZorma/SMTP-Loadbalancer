@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from . import __version__, auth, config, dovecot, settings
+from . import __version__, alerts, auth, config, dovecot, settings
 from .core import Core, label
 from .db import DB
 from .logparse import Tailer
@@ -115,7 +115,8 @@ def run():
 
         tailer = Tailer(cfg.log_file, db, core.stop_event)
         notifier = Notifier(cfg, db, core.stop_event)
-        for fn in (core.health_loop, core.dnsbl_loop, core.maintenance_loop, tailer.run, notifier.run, watchdog,
+        for fn in (core.health_loop, core.dnsbl_loop, core.maintenance_loop, tailer.run, notifier.run,
+                   alerts.Alerts(cfg, db, core).run, watchdog,
                    resolver_loop, dovecot_loop):
             threading.Thread(target=fn, daemon=True, name=fn.__name__).start()
 

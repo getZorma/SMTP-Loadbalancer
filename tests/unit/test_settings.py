@@ -304,7 +304,7 @@ class BootPostfix:
     def __init__(self, cfg, ok):
         self.cfg, self.ok, self.applied = cfg, ok, []
 
-    def apply(self, relays, relay_tls="may", routes=None):
+    def apply(self, relays, relay_tls="may", routes=None, blocks=None):
         self.applied.append(self.cfg.inet_protocols)
 
     def start(self):

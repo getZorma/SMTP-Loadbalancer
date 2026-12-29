@@ -14,7 +14,8 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, agents, auth, dnsbl, dovecot, history, notify, settings
+from . import __version__, agents, alerts, auth, dnsbl, dovecot, guard, history, notify, settings
+from .guard import domain_matcher
 from .logparse import CLIENT_BUCKETS, DOMAIN_RE, REASONS, SERVICES
 from .config import parse_ip, valid_host
 from .core import label
@@ -33,9 +34,11 @@ USER_RE = re.compile(r"^[a-z0-9][a-z0-9._@+-]{0,63}$")
 INT_SETTINGS = {
     "active_percent": (1, 100), "health_interval": (10, 3600), "dnsbl_enabled": (0, 1),
     "dnsbl_auto_block": (0, 1), "provider_avoid": (0, 1), "dnsbl_interval_min": (5, 1440), "dnsbl_threshold": (1, 20),
-    "warmup_days": (0, 30), "retention_days": (1, 3650), "detail_retention_days": (1, 365),
+    "warmup_days": (0, 30), "guard_min": (10, 10**6), "guard_factor": (1, 100), "guard_block_min": (5, 43200),
+    "alert_listed": (0, 1), "alert_queue": (0, 10**6), "alert_bounce": (0, 100), "weekly_report": (0, 1),
+    "retention_days": (1, 3650), "detail_retention_days": (1, 365),
 }
-CHOICE_SETTINGS = {"relay_tls": tuple(TLS_LEVELS)}
+CHOICE_SETTINGS = {"relay_tls": tuple(TLS_LEVELS), "guard_mode": guard.MODES}
 MAX_BODY = 64 * 1024
 NETWORKBOX_MAX = 2000        # Domains in der Liste „NetworkBox Domains“
 
@@ -105,19 +108,6 @@ def parse_domains(value) -> list[str]:
         raise ValueError("Ungültige Domain: " + ", ".join(b[:80] for b in bad[:5])
                          + (f" und {len(bad) - 5} weitere" if len(bad) > 5 else ""))
     return list(dict.fromkeys(out))
-
-
-def domain_matcher(entries):
-    """„example.com“ trifft genau diese Domain, „*.example.com“ alle Subdomains (nicht die Domain selbst)."""
-    exact = {e for e in entries if not e.startswith("*.")}
-    wild = {e[2:] for e in entries if e.startswith("*.")}
-
-    def match(domain: str) -> bool:
-        if domain in exact:
-            return True
-        parts = domain.split(".") if wild else ()
-        return any(".".join(parts[i:]) in wild for i in range(1, len(parts)))
-    return match
 
 
 def versioned_index() -> str:
@@ -793,6 +783,10 @@ def create_app(cfg, db, core) -> FastAPI:
         for k, allowed in CHOICE_SETTINGS.items():
             v = db.get(k)
             out[k] = v if v in allowed else allowed[0]
+        out["guard_ignore"] = db.get("guard_ignore").split()
+        # Webhook-Adressen und Bot-Token sind geheim: nur anzeigen, dass und wohin
+        out["webhook_type"], out["webhook_chat"] = db.get("webhook_type"), db.get("webhook_chat")
+        out["webhook_set"] = bool(db.get("webhook_url"))
         out["networkbox_domains"] = db.get("networkbox_domains").split()
         out["spamhaus_dqs_key_set"] = bool(db.get("spamhaus_dqs_key"))
         # Server-Einstellungen (Datenbank; mynetworks ohne das immer erlaubte Loopback)
@@ -844,6 +838,23 @@ def create_app(cfg, db, core) -> FastAPI:
                 plain["notify_email"] = notify.parse_address(body["notify_email"])
             except ValueError as e:
                 raise HTTPException(400, str(e))
+        if "guard_ignore" in body:
+            try:
+                plain["guard_ignore"] = guard.parse_ignore(body["guard_ignore"])
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        if any(k in body for k in ("webhook_type", "webhook_url", "webhook_chat")):
+            kind = str(body.get("webhook_type", db.get("webhook_type")) or "")
+            if kind not in alerts.WEBHOOKS:
+                raise HTTPException(400, "Webhook: Art ungültig")
+            same = kind == db.get("webhook_type")
+            url = str(body.get("webhook_url") or "").strip() or (db.get("webhook_url") if same else "")
+            chat = str(body.get("webhook_chat", db.get("webhook_chat")) or "").strip() if kind == "telegram" else ""
+            try:
+                alerts.parse_webhook(kind, url, chat)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            plain.update(webhook_type=kind, webhook_url=url if kind else "", webhook_chat=chat)
         if "dnsbl_zones" in body:
             zones = [z for z in re.split(r"[,\s]+", str(body["dnsbl_zones"] or "").lower()) if z]
             bad = [z for z in zones if not dnsbl.ZONE_RE.match(z)]
@@ -858,6 +869,8 @@ def create_app(cfg, db, core) -> FastAPI:
 
         def show(k, v):
             if k == "dnsbl_zones":
+                return k
+            if k in ("webhook_url", "guard_ignore"):
                 return k
             if k == "spamhaus_dqs_key":
                 return k + (" gesetzt" if v else " entfernt")
@@ -930,6 +943,74 @@ def create_app(cfg, db, core) -> FastAPI:
             raise HTTPException(502, f"Testmail nicht angenommen: {e}")
         db.audit(who, "Testmail verschickt", f"an {to}")
         return {"ok": True, "to": to}
+
+    @app.post("/api/webhook/test")
+    def webhook_test(who: str = Depends(user)):
+        hook = alerts.webhook_of(db)
+        if not hook:
+            raise HTTPException(400, "Es ist kein Webhook gespeichert")
+        try:
+            alerts.send_webhook(cfg, *hook, "Test", "Diese Testnachricht wurde im Dashboard ausgelöst.")
+        except (OSError, ValueError) as e:
+            raise HTTPException(502, str(e))
+        db.audit(who, "Webhook getestet", hook[0])
+        return {"ok": True}
+
+    @app.post("/api/report/send")
+    def report_send(who: str = Depends(user)):
+        to = db.get("notify_email")
+        if not to:
+            raise HTTPException(400, "Es ist keine Benachrichtigungsadresse gespeichert")
+        subject, text = alerts.weekly(cfg, db, int(time.time()), domain_matcher(db.get("networkbox_domains").split()))
+        try:
+            notify.send(cfg, to, subject, text)
+        except (OSError, smtplib.SMTPException) as e:
+            raise HTTPException(502, f"Bericht nicht angenommen: {e}")
+        db.audit(who, "Wochenbericht verschickt", f"an {to}")
+        return {"ok": True, "to": to}
+
+    # ---------- Spam-Bremse ----------
+    @app.get("/api/guard")
+    def guard_state(who: str = Depends(user)):
+        now = int(time.time())
+        events = [dict(e, limit=e["limit_"], active=e["action"] == "block" and not e["released"] and e["until"] > now)
+                  for e in db.q("SELECT * FROM guard_events ORDER BY id DESC LIMIT 200")]
+        for e in events:
+            del e["limit_"]
+        return {"now": now, "mode": db.get("guard_mode"), "min": db.get_int("guard_min", 500), "factor": db.get_int("guard_factor", 3),
+                "block_min": db.get_int("guard_block_min", 60), "top": guard.top(db, cfg, now), "events": events,
+                "ignore": db.get("guard_ignore").split()}
+
+    @app.post("/api/guard/block")
+    def guard_block(body: dict = Body(...), who: str = Depends(user)):
+        kind, key = body.get("kind"), str(body.get("key") or "").strip().lower()
+        if kind not in guard.KINDS or not guard.KEY_RE.fullmatch(key):
+            raise HTTPException(400, "Eintrag ungültig")
+        if kind == "ip":
+            try:
+                key = parse_ip(key)
+            except ValueError:
+                raise HTTPException(400, "IP-Adresse ungültig")
+            if ipaddress.ip_address(key).is_loopback:
+                raise HTTPException(400, "Der Loadbalancer selbst lässt sich nicht sperren")
+        elif kind == "address" and not notify.ADDRESS_RE.fullmatch(key):
+            raise HTTPException(400, "E-Mail-Adresse ungültig")
+        try:
+            minutes = int(body.get("minutes") or db.get_int("guard_block_min", 60))
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(400, "Dauer ungültig")
+        if not 1 <= minutes <= 366 * 1440:
+            raise HTTPException(400, "Dauer ungültig")
+        guard.add(db, kind, key, "block", int(time.time()), who, minutes=minutes)
+        core.reconcile()
+        return {"ok": True}
+
+    @app.post("/api/guard/{event_id}/release")
+    def guard_release(event_id: int, who: str = Depends(user)):
+        if not guard.release(db, min(event_id, 2**62), who):
+            raise HTTPException(404, "Keine aktive Sperre")
+        core.reconcile()
+        return {"ok": True}
 
     # ---------- SMTP-Benutzer (Port 587) ----------
     @app.get("/api/smtp-users")

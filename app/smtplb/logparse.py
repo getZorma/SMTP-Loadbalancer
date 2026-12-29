@@ -7,6 +7,8 @@ import re
 import time
 from collections import Counter
 
+from . import guard
+
 log = logging.getLogger("smtplb.log")
 
 LINE_RE = re.compile(
@@ -15,7 +17,7 @@ LINE_RE = re.compile(
 QID = r"(?P<qid>[0-9A-Za-z]{6,})"
 CLIENT_RE = re.compile(rf"^{QID}: client=(?P<host>[^\[]*)\[(?P<ip>[^\]]+)\]"
                        r"(?:.*?sasl_username=(?P<sasl>[^,\s]+))?")
-FROM_RE = re.compile(rf"^{QID}: from=<(?P<from>[^>]*)>, size=(?P<size>\d+), nrcpt=")
+FROM_RE = re.compile(rf"^{QID}: from=<(?P<from>[^>]*)>, size=(?P<size>\d+), nrcpt=(?P<nrcpt>\d+)")
 EXPIRED_RE = re.compile(rf"^{QID}: from=<(?P<from>[^>]*)>, status=expired, returned to sender")
 TO_RE = re.compile(rf"^{QID}: to=<(?P<to>[^>]*)>,(?: orig_to=<[^>]*>,)? relay=(?P<relay>[^,]+),"
                    r".*? delay=(?P<delay>[\d.]+),.*? dsn=(?P<dsn>[\d.]+), status=(?P<status>\w+)"
@@ -30,6 +32,7 @@ REJECT_REST_RE = re.compile(r"^(?P<subject><[^<>]*>: )?(?P<text>[^<>]*?);(?: fro
                             r"(?: to=<(?P<to>[^<>]*)>)?(?: proto=\S+)?(?: helo=<[^<>]*>)?$")
 REJECT_TEXT_RE = re.compile(r"(?P<text>Client host rejected: Access denied|"
                             r"(?:Sender|Recipient) address rejected: (?:invalid address|Access denied)|"
+                            r"(?:Client host|Sender address|SASL login name) rejected: Sending limit exceeded, temporarily blocked|"
                             r"Message size exceeds fixed limit); (?:from|to|proto)=")
 DOMAIN_RE = re.compile(r"[\w.-]{1,255}|\[[0-9A-Fa-f:.IPv]{1,60}\]")
 RELAY_RE = re.compile(r"^(?P<host>[^\[]+)\[(?P<ip>[^\]]+)\]:(?P<port>\d+)$")
@@ -61,7 +64,7 @@ UNKNOWN_CLIENT = "(unbekannt)"
 CLIENT_BUCKETS = (OTHER_CLIENTS, UNKNOWN_CLIENT)    # stehen in der Spalte client, wo keine IP bekannt ist
 # Gründe einer Ablehnung (feste Codes; die Oberfläche übersetzt sie)
 REASONS = ("not_whitelisted", "auth_failed", "auth_required", "tls_required", "too_large",
-           "invalid_address", "rate_limited", "other")
+           "invalid_address", "rate_limited", "sender_blocked", "other")
 SERVICES = ("smtp", "submission")   # Port 25 bzw. 587 (Syslog-Name postfix/smtpd bzw. postfix/submission/smtpd)
 # für alte Zeilen ohne Dienst: diese Gründe kommen nur auf einem Port vor
 REASON_SERVICE = {"not_whitelisted": "smtp", "auth_required": "submission", "auth_failed": "submission",
@@ -82,6 +85,8 @@ def classify(text: str, service: str = "") -> str:
     """SMTP-Antwort bzw. Logtext einer Ablehnung -> Grund (REASONS). service: "smtp",
     "submission" oder "" (alte Zeilen)."""
     t = (text or "").lower()
+    if "sending limit exceeded" in t:       # guard.REPLY
+        return "sender_blocked"
     if "client host rejected: access denied" in t:
         return "not_whitelisted"
     if "relay access denied" in t or "recipient address rejected: access denied" in t:
@@ -171,7 +176,7 @@ def parse_line(line: str, now=None) -> dict | None:
     if prog == "qmgr":
         f = FROM_RE.match(msg)
         if f:
-            return {"type": "from", "qid": f["qid"], "sender_domain": domain_of(f["from"]),
+            return {"type": "from", "ts": parse_ts(m, now), "nrcpt": int(f["nrcpt"]), "qid": f["qid"], "sender_domain": domain_of(f["from"]),
                     "sender": norm_addr(f["from"]), "size": int(f["size"])}
         x = EXPIRED_RE.match(msg)
         if x:  # Zustellfrist abgelaufen: eine Zeile je Mail, keine to=-Zeilen mehr
@@ -355,7 +360,7 @@ class Ingest:
             if pos is not None:
                 self.db.set("log_pos", pos)
             return 0
-        n = 0
+        n, boxed = 0, None
         with self.db.tx():
             relays = self.db.q("SELECT id, host, port, last_ip FROM relays")
             for ev in events:
@@ -366,6 +371,13 @@ class Ingest:
                               "sasl_user=excluded.sasl_user",
                               (ev["qid"], int(now or time.time()), ev["client"], ev["sasl_user"]))
                 elif t == "from":
+                    # beim ersten Mal (Wiederholungen aus der Warteschlange loggt qmgr genauso) für die Spam-Bremse
+                    old = self.db.one("SELECT client, sasl_user, sender_domain FROM queue_meta WHERE qid=?", (ev["qid"],))
+                    if not old or not old["sender_domain"]:
+                        if boxed is None:
+                            boxed = guard.domain_matcher(self.db.get("networkbox_domains").split())
+                        guard.count(self.db, boxed, ev["ts"], ev["nrcpt"], ev["sender"], ev["sender_domain"],
+                                    old["client"] if old else "", old["sasl_user"] if old else "")
                     self.db.x("INSERT INTO queue_meta(qid,ts,sender_domain,sender,size) VALUES(?,?,?,?,?) "
                               "ON CONFLICT(qid) DO UPDATE SET sender_domain=excluded.sender_domain, "
                               "sender=excluded.sender, size=excluded.size",

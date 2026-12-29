@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 
-from . import agents, dnsbl, health, history
+from . import agents, dnsbl, guard, health, history
 from .selector import plan, warm_step
 
 log = logging.getLogger("smtplb.core")
@@ -64,7 +64,8 @@ class Core:
                     r["warm"] = 0
                     self.db.x("UPDATE relays SET warm=0 WHERE id=?", (r["id"],))
             history.sync(self.db, now)
-            self.postfix.apply(relays, relay_tls=self.db.get("relay_tls", "may"), routes=self._provider_routes(relays))
+            self.postfix.apply(relays, relay_tls=self.db.get("relay_tls", "may"), routes=self._provider_routes(relays),
+                               blocks=guard.blocks(self.db, now))
 
     def _provider_routes(self, relays) -> dict:
         """agents.routes; neu gelernte Domains höchstens alle 10 Minuten (jede Änderung lädt Postfix neu)"""
@@ -288,6 +289,7 @@ class Core:
                 self.db.x("DELETE FROM deliveries WHERE ts < ?", (now - detail,))
                 self.db.x("DELETE FROM queue_meta WHERE ts < ?", (now - 8 * 86400,))
                 self.db.x("DELETE FROM relay_history WHERE end < ?", (now - 400 * 86400,))
+                self.db.x("DELETE FROM guard_events WHERE ts < ? AND until < ?", (now - 90 * 86400, now))
                 self.db.x("DELETE FROM relay_results WHERE ts < ?", (now - detail,))
                 self.db.x("DELETE FROM agg_final WHERE hour < ?", (now - keep,))
                 self.db.x("DELETE FROM relay_qid WHERE ts < ?", (now - 8 * 86400,))

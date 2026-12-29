@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+from . import guard
 from .logparse import mask_addresses
 
 log = logging.getLogger("smtplb.postfix")
@@ -78,7 +79,7 @@ mailbox_size_limit = 0
 # Annahme: Port 25 nur aus mynetworks, Port 587 nur mit Login (master.cf)
 smtpd_relay_restrictions = permit_mynetworks, reject
 # < und > in Adressen (quoted local-part) würden Felder im Postfix-Log fälschen
-smtpd_recipient_restrictions = check_recipient_access regexp:{{{{/[<>]/ REJECT invalid address}}}}
+smtpd_recipient_restrictions = check_client_access cidr:{blocked_ip}, check_sasl_access texthash:{blocked_login}, check_sender_access texthash:{blocked_address}, check_recipient_access regexp:{{{{/[<>]/ REJECT invalid address}}}}
 smtpd_sender_restrictions = check_sender_access regexp:{{{{/^<>$$/ DUNNO}},{{/[<>]/ REJECT invalid address}}}}
 # ohne Relay (retry-Transport) annehmen und in die Warteschlange legen statt 450 beim RCPT
 smtpd_reject_unlisted_recipient = no
@@ -127,6 +128,10 @@ def _randmap(relays) -> str:
     return "randmap:{" + ", ".join("smtp:" + nexthop(r) for r, x in zip(relays, w) for _ in range(x // g)) + "}"
 
 
+def block_file(cfg, kind: str) -> str:
+    return os.path.join(cfg.postfix_dir, f"blocked_{kind}")
+
+
 def route_file(cfg, i: int) -> str:
     return os.path.join(cfg.postfix_dir, f"route_{i}")
 
@@ -153,7 +158,8 @@ def render_main_cf(cfg, relays: list[dict], relay_tls: str = "may", routes: dict
                             for n in cfg.mynetworks),
         size_limit=size_limit(cfg, relays), tls_cert=cfg.tls_cert, tls_key=cfg.tls_key,
         auth_socket=cfg.auth_socket, transport=transport, fallback=fallback,
-        tls_level=TLS_LEVELS.get(relay_tls, "may"))
+        tls_level=TLS_LEVELS.get(relay_tls, "may"),
+        **{f"blocked_{k}": block_file(cfg, k) for k in guard.KINDS})
 
 
 def _raise(e):
@@ -165,7 +171,7 @@ class Postfix:
         self.cfg = cfg
         self.started = False
         self.applied = None             # zuletzt erfolgreich übernommene main.cf
-        self.applied_tables = []        # deren Tabellen für einzelne Anbieter
+        self.applied_tables = {}        # deren Tabellen (einzelne Anbieter, gesperrte Absender)
         self.applied_active = set()     # deren aktive Relays (Nexthops)
         self.applied_protocols = None   # deren inet_protocols (Änderung braucht stop + start)
         self.start_failed = False       # letztes stop + start gescheitert: Postfix läuft nicht
@@ -193,21 +199,25 @@ class Postfix:
             f.write(MASTER_CF.format(smtp_port=self.cfg.smtp_port,
                                      submission_port=self.cfg.submission_port))
 
-    def apply(self, relays: list[dict], relay_tls: str = "may", routes: dict | None = None) -> bool:
+    def apply(self, relays: list[dict], relay_tls: str = "may", routes: dict | None = None,
+              blocks: dict | None = None) -> bool:
         """Schreibt main.cf und lädt Postfix neu, wenn sie sich gegenüber dem zuletzt
         erfolgreich übernommenen Stand geändert hat (ein fehlgeschlagenes reload wird
         beim nächsten Aufruf wiederholt)."""
         path = os.path.join(self.cfg.postfix_dir, "main.cf")
         new = render_main_cf(self.cfg, relays, relay_tls, routes)
-        tables = ["".join(f"/@{re.escape(d)}$/ x\n" for d in doms) for doms, _ in (routes or {}).values()]
+        tables = {route_file(self.cfg, i): "".join(f"/@{re.escape(d)}$/ x\n" for d in doms)
+                  for i, (doms, _) in enumerate((routes or {}).values())}
+        # Spam-Bremse: gesperrte IPs, Logins und Absenderadressen (guard.blocks)
+        tables.update({block_file(self.cfg, k): "".join(f"{x} {guard.REPLY}\n" for x in (blocks or {}).get(k, []))
+                       for k in guard.KINDS})
         active = {nexthop(r) for r in relays if r["active"]}
         if (new, tables) == (self.applied, self.applied_tables) and not self.start_failed:
             return False
-        for i, text in enumerate(tables):       # vor main.cf, die darauf verweist
-            tmp = route_file(self.cfg, i) + ".tmp"
-            with open(tmp, "w") as f:
+        for file, text in tables.items():       # vor main.cf, die darauf verweist
+            with open(file + ".tmp", "w") as f:
                 f.write(text)
-            os.replace(tmp, route_file(self.cfg, i))
+            os.replace(file + ".tmp", file)
         self.applied_tables = tables
         try:
             with open(path) as f:

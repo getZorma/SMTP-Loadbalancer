@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-SETUP_VERSION="1.8.0"
+SETUP_VERSION="1.9.0"
 
 GITHUB_REPO="getZorma/SMTP-Loadbalancer"
 DEFAULT_IMAGE="ghcr.io/getzorma/smtp-loadbalancer:latest"

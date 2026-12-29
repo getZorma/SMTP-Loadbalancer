@@ -326,6 +326,22 @@ def main():
     wait_for(lambda: not api("GET", "/api/final")["avoid"], 45, "Ausweichen ausgeschaltet")
     time.sleep(3)
 
+    # 3a2) Spam-Bremse: gesperrte Adresse wird vorläufig abgewiesen, andere nicht; Freigabe wirkt sofort
+    api("POST", "/api/guard/block", {"kind": "address", "key": "gesperrt@absender-test.example", "minutes": 5})
+    time.sleep(2)
+    base = counts()
+    code, msg = smtp_try("Gesperrt@absender-test.example", "x@empfaenger-test.example")
+    check(code == 450, f"gesperrte Absenderadresse abgewiesen ({code} {msg[:60]})")
+    code, _ = smtp_try("frei@absender-test.example", "x@empfaenger-test.example")
+    check(code == 250, f"andere Adresse derselben Domain angenommen ({code})")
+    g = wait_for(lambda: (x := api("GET", "/api/guard")) and any(e["active"] for e in x["events"]) and x, 5, "Sperre in der Liste")
+    api("POST", f"/api/guard/{g['events'][0]['id']}/release")
+    time.sleep(2)
+    code, _ = smtp_try("gesperrt@absender-test.example", "x@empfaenger-test.example")
+    check(code == 250, f"nach der Freigabe wieder angenommen ({code})")
+    wait_delivered(base, 2)
+    check(any(t_["kind"] == "address" and t_["count"] >= 40 for t_ in g["top"]), "Versand der letzten Stunde je Absender gezählt")
+
     # 3b) relay_tls: Fake-Relays können kein STARTTLS -> "encrypt" stellt zurück (kein Bounce)
     api("PUT", "/api/settings", {"relay_tls": "encrypt"})
     pc = docker("exec", C, "postconf", "-h", "smtp_tls_security_level").stdout.strip()

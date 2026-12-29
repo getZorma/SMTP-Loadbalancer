@@ -69,7 +69,7 @@ def send(cfg, to: str, subject: str, text: str):
 def send_test(cfg, to: str):
     send(cfg, to, f"Testmail von {cfg.hostname}",
          f"Diese Testmail wurde im Dashboard von {cfg.hostname} ausgelöst.\n\n"
-         "An diese Adresse geht künftig eine Nachricht, wenn die aktiven Relays wechseln.\n")
+         "An diese Adresse gehen künftig Nachrichten bei Relay-Wechseln und Alarmen.\n")
 
 
 def change_mail(cfg, old: dict, relays: list[dict]) -> tuple[str, str]:
@@ -116,8 +116,9 @@ class Notifier:
         if self.seen != set(active):
             self.seen, self.since = set(active), now
             self.retry_at, self.fails = 0.0, 0
-        last, to = self._last(), self.db.get("notify_email")
-        if last is None or not to or set(last) == set(active):
+        from . import alerts
+        last, to, hook = self._last(), self.db.get("notify_email"), alerts.webhook_of(self.db)
+        if last is None or not (to or hook) or set(last) == set(active):
             # nichts zu melden: Stand übernehmen (ohne Adresse nichts für später ansammeln)
             if last != active:
                 self.db.set("notify_state", json.dumps(active))
@@ -126,7 +127,8 @@ class Notifier:
             return
         subject, text = change_mail(self.cfg, last, relays)
         try:
-            send(self.cfg, to, subject, text)
+            if to:
+                send(self.cfg, to, subject, text)
         except (OSError, smtplib.SMTPException) as e:
             self.fails += 1
             wait = min(RETRY_MAX, 30 * 2 ** min(self.fails, 10))
@@ -134,7 +136,9 @@ class Notifier:
             log.warning("Benachrichtigung an %s nicht eingeliefert (%s) – neuer Versuch in %d s", to, e, wait)
             return
         self.db.set("notify_state", json.dumps(active))
-        self.db.audit("system", "Benachrichtigung verschickt", f"an {to}: {subject}")
+        alerts.enqueue(self.db, subject, text, email=False)
+        if to:
+            self.db.audit("system", "Benachrichtigung verschickt", f"an {to}: {subject}")
 
     def run(self):
         while not self.stop.is_set():

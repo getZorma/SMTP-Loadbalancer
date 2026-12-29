@@ -473,7 +473,7 @@
 
   const VIEWS = {};
   const VIEW_TITLES = {
-    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", endzustellung: "Endzustellung", abgelehnt: "Abgelehnt",
+    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", endzustellung: "Endzustellung", bremse: "Spam-Bremse", abgelehnt: "Abgelehnt",
     warteschlange: "Warteschlange", einstellungen: "Einstellungen", protokoll: "Protokoll",
   };
 
@@ -1642,6 +1642,8 @@
       text: (p) => `Der Client steht nicht in den erlaubten Netzen für Port ${p.smtp}. Darf er einliefern, seine IP dort eintragen.` },
     auth_failed: { label: "Falsche Zugangsdaten", icon: "key", fix: ["benutzer", "SMTP-Benutzer öffnen"],
       text: () => "Benutzername oder Passwort war falsch. Bei eigenen Geräten die Zugangsdaten prüfen, bei fremden IPs sind es meist Rateversuche." },
+    sender_blocked: { label: "Spam-Bremse", icon: "shield", fix: ["alarme", "Spam-Bremse einstellen"],
+      text: () => "Der Absender hat viel mehr verschickt als üblich oder wurde von Hand gesperrt. Er wird vorläufig abgewiesen." },
     auth_required: { label: "Anmeldung erforderlich", icon: "lock", fix: ["benutzer", "SMTP-Benutzer öffnen"],
       text: () => "Der Client wollte ohne Anmeldung senden. Im Gerät oder Programm die Zugangsdaten eines SMTP-Benutzers hinterlegen." },
     tls_required: { label: "TLS erforderlich", icon: "shield",
@@ -2047,7 +2049,7 @@
   const targetCount = (total, pct) => (total <= 0 ? 0 : Math.max(1, Math.ceil(total * Math.min(100, Math.max(1, pct)) / 100)));
 
   const SETTINGS_TABS = [["server", "Server"], ["relays", "Relays"], ["pruefung", "Verteilung & Prüfungen"],
-    ["networkbox", "NetworkBox Domains"], ["benutzer", "SMTP-Benutzer"], ["passwort", "Admin-Passwort"]];
+    ["alarme", "Alarme & Spam-Bremse"], ["networkbox", "NetworkBox Domains"], ["benutzer", "SMTP-Benutzer"], ["passwort", "Admin-Passwort"]];
 
   VIEWS.einstellungen = (main, params, ctx) => {
     // ---------- Tabs: alle Bereiche bleiben im DOM (Eingaben überleben den Wechsel), der aktive steht als ?s= in der Adresse ----------
@@ -2166,7 +2168,7 @@
     const loadError = (e, retry) => h("div", { class: "card-body" }, errorBox(e, retry));
 
     const secServer = panels.server, secRelays = panels.relays, secSettings = panels.pruefung,
-      secUsers = panels.benutzer, secPw = panels.passwort, secBox = panels.networkbox;
+      secUsers = panels.benutzer, secPw = panels.passwort, secBox = panels.networkbox, secAlarm = panels.alarme;
     main.append(pageHead("Einstellungen", "Gespeicherte Änderungen wirken sofort und werden im Protokoll vermerkt"),
       tablist, h("div", { class: "settings" }, Object.values(panels)));
     showTab(tabFrom(params));
@@ -2292,20 +2294,21 @@
 
     // ---------- Laden (Server, Verteilung & Prüfungen, NetworkBox Domains) ----------
     /** parts: welche Formulare neu gezeichnet werden – ungespeicherte Eingaben im anderen bleiben erhalten */
-    async function loadSettings(parts = ["server", "rest", "networkbox"], serverWarning) {
+    async function loadSettings(parts = ["server", "rest", "alarme", "networkbox"], serverWarning) {
       try {
         const st = await api("GET", "/api/settings");
         if (!ctx.alive) return;
         settings = st;
         if (parts.includes("server")) renderServer(serverWarning);
-        const snd = secSettings.querySelector(".notify-sender");
+        const snd = secAlarm.querySelector(".notify-sender");
         if (snd) snd.textContent = st.notify_sender;      // Hostname im Tab „Server“ geändert
         if (parts.includes("rest")) renderSettings();
+        if (parts.includes("alarme")) renderAlarms(st);
         if (parts.includes("networkbox")) renderNetworkbox(st.networkbox_domains || []);
       } catch (e) {
         if (!ctx.alive || e.status === 401) return;
         const secs = [parts.includes("server") && secServer, parts.includes("rest") && secSettings,
-          parts.includes("networkbox") && secBox].filter(Boolean);
+          parts.includes("alarme") && secAlarm, parts.includes("networkbox") && secBox].filter(Boolean);
         const retry = () => { secs.forEach((el) => setKids(el, loading())); loadSettings(parts, serverWarning); };
         secs.forEach((el) => setKids(el, loadError(e, retry)));
       }
@@ -2433,17 +2436,7 @@
 
     function renderSettings() {
       const st = settings;
-      const numField = (key, label, unit, min, max, hint) => {
-        const inp = h("input", { type: "number", name: key, min: String(min), max: String(max), value: String(st[key] ?? ""), required: true });
-        return { inp, el: h("label", { class: "field" }, h("span", { text: label }),
-          h("span", { class: "suffix-input" }, inp, unit ? h("span", { text: unit }) : null),
-          hint ? h("span", { class: "hint" }, hint) : null) };
-      };
-      const checkField = (key, label, hint) => {
-        const inp = h("input", { type: "checkbox", name: key, checked: !!st[key] });
-        return { inp, el: h("label", { class: "check" }, inp, h("span", null, h("strong", { text: label }), hint ? h("span", { class: "hint", text: hint }) : null)) };
-      };
-
+      const { numField, checkField } = fieldsFor(st);
       const calc = h("span");
       const ap = numField("active_percent", "Anteil aktiver Relays", "%", 1, 100, calc);
       const updCalc = () => {
@@ -2482,21 +2475,6 @@
       tlsInputs.forEach((i) => i.addEventListener("change", () => { tlsWarn.hidden = tlsValue() === "may"; }));
       const rd = numField("retention_days", "Statistik aufbewahren", "Tage", 1, 3650, "Stündliche Summen für Diagramme und Ranglisten.");
       const dd = numField("detail_retention_days", "Einzelne Zustellungen aufbewahren", "Tage", 1, 365, "Detailzeilen unter „Zustellungen“ inkl. SMTP-Antwort.");
-      const mailTo = h("input", { type: "email", name: "notify_email", value: st.notify_email || "", maxlength: "254",
-        autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "z. B. admin@example.com" });
-      const senderEl = h("span", { class: "notify-sender", text: st.notify_sender });
-      const testBtn = h("button", { type: "button", class: "btn", text: "Testmail senden" });
-      const syncTest = () => { testBtn.disabled = !st.notify_email || mailTo.value.trim() !== st.notify_email; };
-      mailTo.addEventListener("input", syncTest);
-      syncTest();
-      testBtn.addEventListener("click", async () => {
-        testBtn.disabled = true;
-        try {
-          const r = await api("POST", "/api/notify/test");
-          toast("ok", "Testmail eingeliefert", `An ${r.to}. Ob sie angekommen ist, zeigt das Postfach bzw. „Zustellungen“.`);
-        } catch (e) { toastErr("Testmail nicht verschickt", e); }
-        syncTest();
-      });
       const syncDis = () => { for (const f of [ab.inp, th.inp, iv.inp, zones, key]) f.disabled = !en.inp.checked; };
       en.inp.addEventListener("change", syncDis);
       syncDis();
@@ -2517,12 +2495,6 @@
               key,
               h("span", { class: "hint", text: "Nur nötig, wenn Spamhaus die direkten Anfragen dieses Servers nicht beantwortet (Spamhaus antwortet z. B. nicht über große öffentliche DNS-Resolver oder bei hohem Volumen). Gilt nur für eingetragene Spamhaus-Zonen. Den kostenlosen Key gibt es nach Registrierung beim Spamhaus Data Query Service. Ein gespeicherter Key wird nicht wieder angezeigt." }),
               st.spamhaus_dqs_key_set ? h("label", { class: "check" }, keyRemove, h("span", null, h("strong", { text: "Hinterlegten Key entfernen" }))) : null))),
-        h("div", { class: "fieldset", role: "group", "aria-label": "Benachrichtigung" }, h("h2", { class: "legend-title", text: "Benachrichtigung per E-Mail" }),
-          h("div", { class: "form-grid" },
-            h("label", { class: "field span-all" }, h("span", { text: "E-Mail bei Relay-Wechsel an" }), mailTo,
-              h("span", { class: "hint", text: `Sobald andere Relays aktiv werden, z. B. wegen einer Blacklist, eines Ausfalls oder einer Sperre. Leer lassen für keine Benachrichtigung. ` },
-                "Absender ist ", senderEl, ": Der SPF-Eintrag dieses Hostnamens sollte die IPs der Relays erlauben, sonst landet die Mail leicht im Spam.")),
-            h("div", { class: "span-all" }, testBtn))),
         h("div", { class: "fieldset", role: "radiogroup", "aria-label": "Verschlüsselung zu den Relays" }, h("h2", { class: "legend-title", text: "Verschlüsselung zu den Relays (TLS)" }),
           h("div", { class: "form-grid" },
             TLS.map(([v, label, hint], i) => h("label", { class: "check span-all" }, tlsInputs[i],
@@ -2548,7 +2520,6 @@
         }
         for (const f of [en, ab, pa]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
         if (tlsValue() !== tlsNow) body.relay_tls = tlsValue();
-        if (mailTo.value.trim() !== (st.notify_email || "")) body.notify_email = mailTo.value.trim();
         const z = splitList(zones.value).join(" ").toLowerCase();
         if (z !== splitList(st.dnsbl_zones).join(" ")) body.dnsbl_zones = z;
         if (keyRemove.checked) body.spamhaus_dqs_key = "";
@@ -2570,14 +2541,148 @@
         });
         if (!ex) refocusSave("pruefung");
         else if (ex.status !== 401) {
-          err.show(ex.message, ex.message.startsWith("Ungültige Blacklist-Zone") ? zones : ex.message.startsWith("Spamhaus-DQS-Key") ? key
-            : ex.message.startsWith("Benachrichtigungsadresse") ? mailTo : null);
+          err.show(ex.message, ex.message.startsWith("Ungültige Blacklist-Zone") ? zones : ex.message.startsWith("Spamhaus-DQS-Key") ? key : null);
         }
       });
 
       setKids(secSettings, h("div", { class: "card-head" },
         h("p", { class: "muted", text: "Wie viele Relays gleichzeitig benutzt werden und wie sie überwacht werden." })), form);
       watchDirty("pruefung", form, () => Object.keys(changes()).length > 0);
+    }
+
+    /** Eingabefelder, vorbelegt aus den Einstellungen st */
+    function fieldsFor(st) {
+      const numField = (key, label, unit, min, max, hint) => {
+        const inp = h("input", { type: "number", name: key, min: String(min), max: String(max), value: String(st[key] ?? ""), required: true });
+        return { inp, el: h("label", { class: "field" }, h("span", { text: label }),
+          h("span", { class: "suffix-input" }, inp, unit ? h("span", { text: unit }) : null),
+          hint ? h("span", { class: "hint" }, hint) : null) };
+      };
+      const checkField = (key, label, hint) => {
+        const inp = h("input", { type: "checkbox", name: key, checked: !!st[key] });
+        return { inp, el: h("label", { class: "check" }, inp, h("span", null, h("strong", { text: label }), hint ? h("span", { class: "hint", text: hint }) : null)) };
+      };
+      return { numField, checkField };
+    }
+
+    // ---------- Alarme & Spam-Bremse ----------
+    const HOOKS = [["", "aus"], ["slack", "Slack"], ["teams", "Microsoft Teams"], ["telegram", "Telegram"], ["json", "eigener Webhook (JSON)"]];
+    const GUARD_MODES = [["warn", "Nur warnen"], ["block", "Login und Absenderadresse sperren, bei IPs warnen"],
+      ["block_ip", "Login, Absenderadresse und IP sperren"], ["off", "Aus"]];
+    function renderAlarms(st) {
+      const { numField, checkField } = fieldsFor(st);
+      const mailTo = h("input", { type: "email", name: "notify_email", value: st.notify_email || "", maxlength: "254",
+        autocomplete: "off", spellcheck: "false", autocapitalize: "off", placeholder: "z. B. admin@example.com" });
+      const senderEl = h("span", { class: "notify-sender", text: st.notify_sender });
+      const testBtn = h("button", { type: "button", class: "btn", text: "Testmail senden" });
+      const syncTest = () => { testBtn.disabled = !st.notify_email || mailTo.value.trim() !== st.notify_email; };
+      mailTo.addEventListener("input", syncTest);
+      syncTest();
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        try {
+          const r = await api("POST", "/api/notify/test");
+          toast("ok", "Testmail eingeliefert", `An ${r.to}. Ob sie angekommen ist, zeigt das Postfach bzw. „Zustellungen“.`);
+        } catch (e) { toastErr("Testmail nicht verschickt", e); }
+        syncTest();
+      });
+      const hookType = selectEl(HOOKS, st.webhook_type || "", () => syncHook(), "Webhook");
+      hookType.name = "webhook_type";
+      const hookUrl = h("input", { type: "password", name: "webhook_url", autocomplete: "off", spellcheck: "false", maxlength: "2000" });
+      const hookChat = h("input", { name: "webhook_chat", value: st.webhook_chat || "", autocomplete: "off", spellcheck: "false", placeholder: "-1001234567890" });
+      const urlLabel = h("span"), urlHint = h("span", { class: "hint" });
+      const urlField = h("label", { class: "field span-all" }, urlLabel, hookUrl, urlHint);
+      const chatField = h("label", { class: "field" }, h("span", { text: "Chat-ID" }), hookChat);
+      const hookTest = h("button", { type: "button", class: "btn", text: "Testnachricht senden" });
+      const syncHook = () => {
+        const k = hookType.value, same = k === st.webhook_type && st.webhook_set;
+        urlField.hidden = !k;
+        chatField.hidden = k !== "telegram";
+        urlLabel.textContent = k === "telegram" ? "Bot-Token" : "Webhook-Adresse";
+        hookUrl.placeholder = same ? "gespeichert – leer lassen, um nichts zu ändern" : k === "telegram" ? "123456789:ABC…" : "https://…";
+        urlHint.textContent = { slack: "Slack: App mit „Incoming Webhooks“ anlegen und die Adresse hier eintragen.",
+          teams: "Teams: im Kanal unter „Workflows“ den Ablauf „Bei Empfang einer Webhookanforderung in einem Kanal posten“ anlegen.",
+          telegram: "Telegram: Bot bei @BotFather anlegen und in den Chat einladen.", json: "Sendet per POST: host, subject, text, time." }[k] || "";
+        hookTest.disabled = !same || !!hookUrl.value || hookChat.value.trim() !== (st.webhook_chat || "");
+      };
+      hookUrl.addEventListener("input", syncHook);
+      hookChat.addEventListener("input", syncHook);
+      hookTest.addEventListener("click", busyButton(hookTest, async () => {
+        try { await api("POST", "/api/webhook/test"); toast("ok", "Testnachricht verschickt"); } catch (e) { toastErr("Testnachricht nicht verschickt", e); }
+      }));
+      syncHook();
+      const al = checkField("alert_listed", "Jede Blacklist-Listung melden", "Auch wenn das Relay nur in Reserve ist, mit den auffälligsten Absendern der letzten 24 Stunden.");
+      const aq = numField("alert_queue", "Warteschlange melden ab", "Mails", 0, 1000000, "Auf dem Loadbalancer und, mit Agent, auf jedem Relay. 0 = nicht melden.");
+      const abn = numField("alert_bounce", "Unzustellbare Mails melden ab", "%", 0, 100, "Der Mails einer Stunde, frühestens ab 50 Stück. 0 = nicht melden.");
+      const wr = checkField("weekly_report", "Wochenbericht per E-Mail", "Montags ab 8 Uhr an die Adresse oben: Mengen, Listungen, Annahme bei den Empfängern, stärkste Absender.");
+      const wrBtn = h("button", { type: "button", class: "btn", text: "Bericht jetzt senden", disabled: !st.notify_email });
+      wrBtn.addEventListener("click", busyButton(wrBtn, async () => {
+        try { const r = await api("POST", "/api/report/send"); toast("ok", "Bericht verschickt", `An ${r.to}`); } catch (e) { toastErr("Bericht nicht verschickt", e); }
+      }));
+      const mode = selectEl(GUARD_MODES, st.guard_mode, () => {}, "Spam-Bremse");
+      mode.name = "guard_mode";
+      const gf = numField("guard_factor", "Auslösen ab dem", "-Fachen", 1, 100, "der stärksten Stunde, die dieser Absender in den letzten 14 Tagen hatte.");
+      const gm = numField("guard_min", "Aber frühestens ab", "Empfängern/Std.", 10, 1000000, "Gilt auch für Absender, die noch nie verschickt haben.");
+      const gb = numField("guard_block_min", "Sperrdauer", "Minuten", 5, 43200, "Danach darf der Absender wieder; verschickt er weiter zu viel, wird er erneut gesperrt.");
+      const ign = h("textarea", { name: "guard_ignore", rows: "4", spellcheck: "false", autocapitalize: "off", class: "mono", placeholder: "newsletter@example.com" });
+      ign.value = (st.guard_ignore || []).join("\n");
+
+      const saveBtn = h("button", { type: "submit", class: "btn btn-primary", text: "Einstellungen speichern" });
+      const msg = h("p", { class: "form-error", role: "alert", hidden: true });
+      const form = h("form", { class: "card-body", novalidate: true },
+        h("div", { class: "fieldset", role: "group", "aria-label": "Benachrichtigung" }, h("h2", { class: "legend-title", text: "E-Mail" }),
+          h("div", { class: "form-grid" },
+            h("label", { class: "field span-all" }, h("span", { text: "Alarme per E-Mail an" }), mailTo,
+              h("span", { class: "hint", text: `Bei jedem Relay-Wechsel und den Problemen unten. Leer lassen für keine E-Mails. ` },
+                "Absender ist ", senderEl, ": Der SPF-Eintrag dieses Hostnamens sollte die IPs der Relays erlauben, sonst landet die Mail leicht im Spam.")),
+            h("div", { class: "span-all" }, testBtn))),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Webhook" }, h("h2", { class: "legend-title", text: "Webhook" }),
+          h("div", { class: "form-grid" }, h("label", { class: "field" }, h("span", { text: "Zusätzlich melden an" }), hookType), chatField, urlField,
+            h("p", { class: "hint span-all", text: "Empfohlen: Fallen alle Relays aus, kommt auch die Alarm-Mail nicht mehr raus. Der Webhook kommt trotzdem an." }),
+            h("div", { class: "span-all" }, hookTest))),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Alarme" }, h("h2", { class: "legend-title", text: "Alarme" }),
+          h("div", { class: "form-grid" }, h("div", { class: "span-all" }, al.el), aq.el, abn.el, h("div", { class: "span-all" }, wr.el), h("div", { class: "span-all" }, wrBtn))),
+        h("div", { class: "fieldset", role: "group", "aria-label": "Spam-Bremse" }, h("h2", { class: "legend-title", text: "Spam-Bremse" }),
+          h("div", { class: "form-grid" }, h("label", { class: "field span-all" }, h("span", { text: "Verschickt jemand plötzlich viel mehr als üblich" }), mode,
+            h("span", { class: "hint", text: "Gesperrte Absender bekommen eine vorläufige Ablehnung (450). Beginne mit „Nur warnen“ und trage Massenversender als Ausnahme ein." })),
+          gf.el, gm.el, gb.el,
+          h("label", { class: "field span-all" }, h("span", { text: "Ausnahmen" }), ign,
+            h("span", { class: "hint", text: "Absenderadressen, Domains (*.example.com für Subdomains), Logins, IPs oder Netze, einer pro Zeile. Mails von NetworkBox Domains zählen nie mit." })))),
+        msg, h("div", { class: "form-actions" }, saveBtn));
+      const err = formError("alarme", form, msg);
+      const nums = [aq, abn, gf, gm, gb];
+      function changes() {
+        const body = {};
+        for (const f of nums) if (f.inp.value !== String(st[f.inp.name] ?? "")) body[f.inp.name] = Number(f.inp.value);
+        for (const f of [al, wr]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
+        if (mailTo.value.trim() !== (st.notify_email || "")) body.notify_email = mailTo.value.trim();
+        if (mode.value !== st.guard_mode) body.guard_mode = mode.value;
+        const list = splitList(ign.value).map((x) => x.toLowerCase());
+        if (list.join(" ") !== (st.guard_ignore || []).join(" ")) body.guard_ignore = list;
+        const chat = hookType.value === "telegram" && hookChat.value.trim() !== (st.webhook_chat || "");
+        if (hookType.value !== (st.webhook_type || "") || hookUrl.value.trim() || chat) {
+          Object.assign(body, { webhook_type: hookType.value, webhook_url: hookUrl.value.trim(), webhook_chat: hookChat.value.trim() });
+        }
+        return body;
+      }
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        err.clear();
+        const body = changes();
+        const bad = nums.find((f) => f.inp.name in body && (f.inp.value === "" || !Number.isInteger(Number(f.inp.value)) || Number(f.inp.value) < Number(f.inp.min) || Number(f.inp.value) > Number(f.inp.max)));
+        if (bad) return err.show(`Erlaubt ist ${bad.inp.min} bis ${bad.inp.max}.`, bad.inp);
+        if (!Object.keys(body).length) { toast("info", "Keine Änderungen", "Es wurde nichts geändert."); return; }
+        const ex = await saving(form, saveBtn, async () => {
+          await api("PUT", "/api/settings", body);
+          toast("ok", "Einstellungen gespeichert");
+          if (ctx.alive) await loadSettings(["alarme"]);
+        });
+        if (!ex) refocusSave("alarme");
+        else if (ex.status !== 401) err.show(ex.message, ex.message.startsWith("Benachrichtigungsadresse") ? mailTo : /Chat-ID/.test(ex.message) ? hookChat
+          : ex.message.startsWith("Webhook") ? hookUrl : ex.message.startsWith("Ausnahmen") ? ign : null);
+      });
+      setKids(secAlarm, h("div", { class: "card-head" }, h("p", { class: "muted", text: "Wer bei Problemen benachrichtigt wird und was bei auffälligem Versand passiert." })), form);
+      watchDirty("alarme", form, () => Object.keys(changes()).length > 0);
     }
 
     // ---------- NetworkBox Domains ----------
@@ -2873,15 +2978,17 @@
       segmented([["6", "6 Stunden"], ["24", "24 Stunden"], ["72", "3 Tage"]], hours, (v) => { hours = v; load(); }, "Zeitraum davor"), box) });
     ctx.onCleanup(() => dlg.close());
 
-    function table(title, rows, first, nameOf) {
+    function table(title, rows, first, nameOf, block) {
       if (!rows.length) return null;
       return [h("h3", { class: "culprit-title", text: title }), h("div", { class: "table-scroll" }, tableEl(
-        [first, { t: "Mails", cls: "r" }, { t: "Anteil", cls: "r" }, { t: "üblich", cls: "r" }, { t: "Fehler", cls: "r" }, "Auffällig"],
+        [first, { t: "Mails", cls: "r" }, { t: "Anteil", cls: "r" }, { t: "üblich", cls: "r" }, { t: "Fehler", cls: "r" }, "Auffällig", { t: "", cls: "r" }],
         rows.map((r) => h("tr", null, h("td", { class: "wrap" }, nameOf(r)), h("td", { class: "r", text: num(r.total) }),
           h("td", { class: "r nowrap", text: fmtPct(r.share) }), h("td", { class: "r", text: r.usual ? num(Math.round(r.usual)) : "–" }),
           h("td", { class: "r", text: num(r.bounced) }),
           h("td", { class: "nowrap" }, r.flags.length ? r.flags.map((f) => [h("span", { class: `badge badge-sm ${f === "new" ? "neutral" : "warn"}` },
-            icon(FLAGS[f][0]), f === "spike" ? `${NF1.format(r.factor)}-fach` : FLAGS[f][1]), " "]) : h("span", { class: "faint", text: "–" }))))))];
+            icon(FLAGS[f][0]), f === "spike" ? `${NF1.format(r.factor)}-fach` : FLAGS[f][1]), " "]) : h("span", { class: "faint", text: "–" })),
+          h("td", { class: "r nowrap" }, r.name && block ? h("button", { type: "button", class: "btn btn-sm btn-ghost",
+            onclick: () => guardBlockDialog(r.sasl_user ? "login" : block, r.sasl_user || r.name) }, icon("lock"), "Sperren") : null)))))];
     }
     async function load() {
       const my = ++seq;
@@ -2893,9 +3000,9 @@
         if (!dlg.isConnected || my !== seq) return;
         if (!d.total) { setKids(box, empty("info", "Keine Mails", "In diesem Zeitraum ging nichts über dieses Relay.")); return; }
         setKids(box,
-          table("Absenderadressen", d.addresses, "Adresse", (r) => r.name),
+          table("Absenderadressen", d.addresses, "Adresse", (r) => r.name, "address"),
           table("Absenderdomains", d.domains, "Domain", (r) => r.name),
-          table("Clients und Logins", d.clients, "Client", (r) => [r.name || "unbekannt", r.sasl_user ? h("span", { class: "sub", text: `Login: ${r.sasl_user}` }) : null]),
+          table("Clients und Logins", d.clients, "Client", (r) => [r.name || "unbekannt", r.sasl_user ? h("span", { class: "sub", text: `Login: ${r.sasl_user}` }) : null], "ip"),
           h("p", { class: "muted addr-note", text: `${num(d.total)} Mails von ${fmtWhen(d.since)} bis ${fmtWhen(d.until)}. Sortiert nach Auffälligkeit: Menge, Anstieg gegenüber dem Üblichen und Fehlerquote. `
             + (d.has_base ? `„Üblich“ ist der Durchschnitt gleich langer Zeiträume in den ${d.base_days} Tagen davor, über alle Relays. ` : "Für einen Vergleich mit dem Üblichen gibt es noch zu wenig ältere Daten. ")
             + (d.clients_known ? "" : "Clients und Logins sind für diesen Zeitraum nicht mehr gespeichert. ")
@@ -2918,7 +3025,7 @@
     const state = { range: RANGES.some((r) => r[0] === params.get("range")) ? params.get("range") : "24h",
       relay: isId(params.get("relay")) ? params.get("relay") : "", provider: params.get("provider") || "",
       category: CATS[params.get("category")] ? params.get("category") : "", q: params.get("q") || "" };
-    const content = h("div", null, loading());
+    const content = h("div", { class: "stack" }, loading());
     const search = h("input", { type: "search", value: state.q, placeholder: "Absender, Domain, Client, Antworttext", "aria-label": "Suche", autocomplete: "off", maxlength: "200" });
     const refreshBtn = h("button", { type: "button", class: "btn" }, icon("refresh"), "Aktualisieren");
     refreshBtn.addEventListener("click", busyButton(refreshBtn, () => load()));
@@ -2954,7 +3061,7 @@
       }
       const label = (id) => (data.relays.find((r) => r.id === id) || { label: `Relay ${id}` }).label;
       const relays = data.relays.filter((r) => data.agents[r.id] || data.cells.some((c) => c.relay_id === r.id));
-      const cards = h("div", { class: "tiles final-tiles" }, withAgent.map((r) => {
+      const cards = h("div", { class: "tiles" }, withAgent.map((r) => {
         const a = data.agents[r.id], q = a.queue || {};
         const ok = a.online && !q.error;
         return h("div", { class: "tile" }, h("div", { class: "tile-label", text: r.label }),
@@ -3029,6 +3136,78 @@
   };
 
   // ====================================================================================
+  // Ansicht: Spam-Bremse
+  // ====================================================================================
+  const GKIND = { login: "Login", ip: "Client-IP", address: "Absenderadresse" };
+
+  /** Absender von Hand sperren. -> true, wenn gesperrt */
+  function guardBlockDialog(kind, key) {
+    const k = selectEl(Object.entries(GKIND), kind || "address", () => {}, "Art");
+    const inp = h("input", { value: key || "", autocomplete: "off", spellcheck: "false", autocapitalize: "off", maxlength: "320" });
+    const dur = selectEl([["60", "1 Stunde"], ["240", "4 Stunden"], ["1440", "1 Tag"], ["10080", "1 Woche"], ["525600", "1 Jahr"]], "1440", () => {}, "Dauer");
+    return openDialog({ title: "Absender sperren", sub: "Seine Mails werden vorläufig abgewiesen (450), schon angenommene Mails werden noch zugestellt.",
+      submitLabel: "Sperren", submitClass: "btn-danger-solid",
+      body: [h("div", { class: "form-grid" }, h("label", { class: "field" }, h("span", { text: "Art" }), k), h("label", { class: "field" }, h("span", { text: "Dauer" }), dur),
+        h("label", { class: "field span-all" }, h("span", { text: "Login, IP oder Adresse" }), inp))],
+      onSubmit: async () => {
+        await api("POST", "/api/guard/block", { kind: k.value, key: inp.value.trim(), minutes: Number(dur.value) });
+        toast("ok", "Absender gesperrt", inp.value.trim());
+      } });
+  }
+
+  VIEWS.bremse = (main, params, ctx) => {
+    const content = h("div", { class: "stack" }, loading());
+    const add = h("button", { type: "button", class: "btn btn-danger", onclick: async () => { if (await guardBlockDialog()) load(); } }, icon("lock"), "Absender sperren");
+    main.append(pageHead("Spam-Bremse", "Wer gerade viel verschickt, und wer deshalb gewarnt oder gesperrt wurde", [add]), content);
+    const act = (btn, title, fn) => { btn.addEventListener("click", busyButton(btn, async () => { try { await fn(); await load(); } catch (e) { toastErr(title, e); } })); return btn; };
+    let seq = 0;
+    async function load() {
+      const my = ++seq;
+      try {
+        const d = await api("GET", "/api/guard");
+        if (ctx.alive && my === seq) render(d);
+      } catch (e) { if (ctx.alive && my === seq && e.status !== 401) setKids(content, errorBox(e, load)); }
+    }
+    function render(d) {
+      const text = { off: "Die Spam-Bremse ist ausgeschaltet.", warn: "Es wird nur gewarnt, nichts automatisch gesperrt.",
+        block: `Logins und Absenderadressen werden automatisch für ${num(d.block_min)} Minuten gesperrt, bei IPs wird gewarnt.`,
+        block_ip: `Logins, Absenderadressen und IPs werden automatisch für ${num(d.block_min)} Minuten gesperrt.` }[d.mode];
+      const note = h("div", { class: "notice notice-row avoid-note" }, icon("shield"), h("div", null, h("strong", { text: `${text} ` }),
+        `Auslöser: mehr als das ${d.factor}-Fache der stärksten Stunde der letzten 14 Tage, frühestens ab ${num(d.min)} Empfängern je Stunde. `, goLink("#/einstellungen?s=alarme", "Einstellen")));
+      const ignoreBtn = (key) => act(h("button", { type: "button", class: "btn btn-sm btn-ghost" }, "Ausnahme"), "Ausnahme nicht gespeichert",
+        async () => { await api("PUT", "/api/settings", { guard_ignore: [...d.ignore, key] }); toast("ok", "Ausnahme eingetragen", key); });
+      const blockBtn = (kind, key) => h("button", { type: "button", class: "btn btn-sm btn-ghost", onclick: async () => { if (await guardBlockDialog(kind, key)) load(); } }, icon("lock"), "Sperren");
+      const active = d.events.filter((e) => e.active);
+      const act1 = active.length ? h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Gerade gesperrt" })),
+        h("div", { class: "table-scroll" }, tableEl(["Absender", "Bis", "Grund", { t: "", cls: "r" }], active.map((e) => h("tr", null,
+          h("td", { class: "wrap" }, e.key, h("span", { class: "sub", text: GKIND[e.kind] })), h("td", { class: "nowrap", text: fmtWhen(e.until) }),
+          h("td", { class: "wrap", text: e.count ? `${num(e.count)} Empfänger in einer Stunde, üblich höchstens ${num(e.usual)}` : `von Hand (${e.actor})` }),
+          h("td", { class: "r nowrap" }, act(h("button", { type: "button", class: "btn btn-sm" }, icon("unlock"), "Freigeben"), "Freigeben fehlgeschlagen",
+            async () => { await api("POST", `/api/guard/${e.id}/release`); toast("ok", "Absender freigegeben", e.key); }))))))) : null;
+      const top = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Letzte Stunde" }), h("span", { class: "muted", text: "angenommene Empfänger je Absender" })),
+        d.top.length ? h("ul", { class: "rank guard-top" }, d.top.map((x) => {
+          const share = Math.min(1, x.count / x.limit), over = x.count > x.limit && !x.ignored;
+          const bar = h("div", { class: "bar guard-bar", "aria-hidden": "true" }, h("i", { class: over ? "seg-rejected" : "seg-sent" }));
+          bar.firstChild.style.width = `${share * 100}%`;
+          return h("li", null, h("span", { class: "name" }, x.key, h("span", { class: "sub", text: `· ${GKIND[x.kind]}${x.ignored ? " · Ausnahme" : ""}` })),
+            h("span", { class: "total" }, `${num(x.count)} von ${num(x.limit)}`), bar);
+        })) : empty("ok", "Kein Versand", "In der letzten Stunde wurde keine Mail angenommen."));
+      const past = d.events.filter((e) => !e.active);
+      const log = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Bisherige Fälle" }), h("span", { class: "muted", text: "90 Tage" })),
+        past.length ? h("div", { class: "table-scroll" }, tableEl(["Zeit", "Absender", "Verschickt", "Folge", { t: "", cls: "r" }], past.map((e) => h("tr", null,
+          h("td", { class: "nowrap", title: fmtFull(e.ts), text: fmtWhen(e.ts) }), h("td", { class: "wrap" }, e.key, h("span", { class: "sub", text: GKIND[e.kind] })),
+          h("td", null, e.count ? [`${num(e.count)} in einer Stunde`, h("span", { class: "sub", text: `üblich höchstens ${num(e.usual)}` })] : h("span", { class: "faint", text: "–" })),
+          h("td", { class: "nowrap" }, e.action === "warn" ? h("span", { class: "badge warn badge-sm" }, icon("warn"), "gewarnt")
+            : h("span", { class: "badge neutral badge-sm" }, icon("unlock"), e.released ? "gesperrt, von Hand freigegeben" : "gesperrt, abgelaufen")),
+          h("td", { class: "r nowrap" }, d.ignore.includes(e.key) ? h("span", { class: "faint", text: "Ausnahme" }) : ignoreBtn(e.key), blockBtn(e.kind, e.key))))))
+          : empty("shield", "Noch keine Auffälligkeiten", "Hier erscheinen Absender, die plötzlich viel mehr verschicken als sonst."));
+      setKids(content, note, act1, top, log);
+    }
+    load();
+    ctx.every(30000, load);
+  };
+
+  // ====================================================================================
   // Ansicht: Protokoll
   // ====================================================================================
   VIEWS.protokoll = (main, params, ctx) => {
@@ -3058,7 +3237,7 @@
 
     const ACT = {
       "gesperrt": "lock", "freigegeben": "unlock", "nicht erreichbar": "warn", "wieder erreichbar": "ok",
-      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "Anbieter gemieden": "ban", "Anbieter wieder freigegeben": "ok", "Agent verbunden": "ok", "hochgefahren": "ok",
+      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "Absender gesperrt": "lock", "Absender freigegeben": "unlock", "Spam-Bremse: Warnung": "warn", "Alarm verschickt": "mail", "Anbieter gemieden": "ban", "Anbieter wieder freigegeben": "ok", "Agent verbunden": "ok", "hochgefahren": "ok",
       "Benachrichtigung verschickt": "mail", "Testmail verschickt": "mail",
     };
     function render() {

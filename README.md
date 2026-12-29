@@ -219,6 +219,7 @@ Die übrigen Tabs, ebenfalls in der Datenbank gespeichert:
 |---|---|
 | Relays | Relays anlegen, bearbeiten, löschen (Startwert bei `install`: `RELAYS`). |
 | Verteilung & Prüfungen | Anteil aktiver Relays, schonendes Hochfahren, Erreichbarkeitsprüfung, Blacklist-Prüfung und automatische Sperre, Blacklist-Zonen, Spamhaus-DQS-Key, Verschlüsselung zu den Relays, Aufbewahrung. |
+| Alarme & Spam-Bremse | Empfängeradresse und Webhook für Alarme, Schwellen, Wochenbericht, Spam-Bremse mit Ausnahmen. |
 | NetworkBox Domains | Domains, die in den Ranglisten der Statistik ausgeblendet werden (siehe [NetworkBox Domains](#networkbox-domains)). |
 | SMTP-Benutzer | Zugänge für Port 587. |
 | Admin-Passwort | Passwort für das Dashboard. |
@@ -301,16 +302,17 @@ sudo chmod 600 data/tls/key.pem
 
 ## Dashboard
 
-Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat neun Bereiche, dazu "Abmelden":
+Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat zehn Bereiche, dazu "Abmelden":
 
 - **Übersicht**: Zustandsbanner (mit Hinweis und Link zu den Einstellungen, wenn noch kein Relay angelegt ist oder außer dem Server selbst niemand einliefern darf, weil es weder erlaubte Netze noch SMTP-Benutzer gibt), alle Relays mit Zustand (aktiv, standby, gesperrt, nicht erreichbar), Hinweis bei Notbetrieb ("aktiv trotz Sperre", "wird aber weiter benutzt"), Lastanteil (Anteil an den erfolgreichen Übergaben der letzten Stunde bzw. 24 Stunden), Zahl der zurückgestellten Zustellversuche und Bounces, angekündigte Höchstgröße (SIZE), Blacklist-Ergebnis, Ergebnis des letzten SMTP-Tests und letzter Fehler. Hier sperrst du Relays (mit Begründung und optionalem Ablaufdatum) und gibst sie wieder frei. "Jetzt prüfen" startet Erreichbarkeitstest und Blacklist-Abfrage sofort.
 - **Statistik**: Verlauf und Ranglisten für 24 Stunden, 7, 30 oder 90 Tage: Last je Relay, Absenderdomains, Empfängerdomains, einliefernde Clients (IP und Login). Ein Klick auf eine Domain öffnet ein Fenster mit den einzelnen E-Mail-Adressen dieser Domain (höchstens die 500 häufigsten); dort lässt sich die Domain auch ausblenden (siehe [NetworkBox Domains](#networkbox-domains)). Auf ein Relay einschränkbar (die Clients-Liste gibt es nur gesamt).
 - **Relay-Historie**: wann welches Relay aktiv, gesperrt, nicht erreichbar oder gelistet war, und wer davor auffällig verschickt hat (siehe [Relay-Historie und Verursacher](#relay-historie-und-verursacher)).
 - **Zustellungen**: einzelne Zustellversuche mit Status, Relay, Domains, Client und Antwort des Relays. Filter nach Status und Relay. Die Suche findet Teile von Domains, Client-IP, Login, Queue-ID und Antworttext, auch bei abgelehnten Einlieferungen: Wer eine fehlende Mail sucht, findet sie hier auch dann, wenn sie nicht angenommen wurde. Ohne Suche fehlen die Ablehnungen in der Liste, damit viele davon die Zustellungen nicht verdrängen.
 - **Endzustellung**: ob Gmail, Microsoft und andere die Mails wirklich annehmen, und die Warteschlange auf jedem Relay (siehe [Agent auf den Relays](#agent-auf-den-relays)).
+- **Spam-Bremse**: wer in der letzten Stunde wie viel verschickt hat, Warnungen und Sperren (siehe [Spam-Bremse](#spam-bremse)).
 - **Abgelehnt**: Einlieferungen, die der Loadbalancer nicht angenommen hat, mit Grund (siehe [Abgelehnte Einlieferungen](#abgelehnte-einlieferungen)).
 - **Warteschlange**: aktuelle Mails in der Postfix-Warteschlange (Domains, Grund der Verzögerung). "Jetzt zustellen" stößt einen Zustellversuch für alle sofort an.
-- **Einstellungen**: sechs Tabs. "Server" (Hostname, erlaubte Netze, maximale Mailgröße, IP-Protokolle, vertraute Proxys, Admin-Benutzername; die Ports und die Dashboard-Adresse aus `.env` nur zur Ansicht), "Relays", "Verteilung & Prüfungen", "NetworkBox Domains", "SMTP-Benutzer" und "Admin-Passwort" (siehe [Einstellungen im Dashboard](#einstellungen-im-dashboard)).
+- **Einstellungen**: sieben Tabs. "Server" (Hostname, erlaubte Netze, maximale Mailgröße, IP-Protokolle, vertraute Proxys, Admin-Benutzername; die Ports und die Dashboard-Adresse aus `.env` nur zur Ansicht), "Relays", "Verteilung & Prüfungen", "Alarme & Spam-Bremse", "NetworkBox Domains", "SMTP-Benutzer" und "Admin-Passwort" (siehe [Einstellungen im Dashboard](#einstellungen-im-dashboard)).
 - **Protokoll**: Verlauf aller Änderungen (Sperren, Freigaben, automatische Aktivierungen, Anmeldungen, fehlgeschlagene Anmeldungen), die letzten 200 oder 1000 Einträge, filterbar.
 
 **Zählweise.** "Zugestellt" und "unzustellbar" zählen je Empfänger. "Zurückgestellt" zählt zurückgestellte Zustellversuche: Jeder erneute Versuch derselben Mail wird wieder gezählt (eine Mail, die viermal scheitert und dann ankommt, ergibt vier zurückgestellte Versuche und eine Zustellung). Eine Mail, die bis zum Ende der Frist (5 Tage) nicht zugestellt werden konnte, zählt einmal als unzustellbar. Das Volumen zählt jede Mail einmal, auch bei mehreren Empfängern. Abgelehnte Einlieferungen zählen in der Statistik nicht unter den vom Client behaupteten Domains; Gründe und Clients zeigt die Ansicht "Abgelehnt".
@@ -354,14 +356,44 @@ Liste interner Report-Domains, die in der Statistik unter Absenderdomains und Em
 
 Ausgeblendet wird nur in diesen beiden Ranglisten, andere Domains rücken nach. Verlauf, Summen, Clients, Relays und "Zustellungen" enthalten die Mails weiterhin. Ein Hinweis in der Statistik nennt, wie viele Domains und Vorgänge im gewählten Zeitraum ausgeblendet sind. Gezählt wird unverändert weiter: Wer eine Domain von der Liste nimmt, sieht auch ihre früheren Zahlen wieder.
 
+### Spam-Bremse
+
+Ein gestohlenes Passwort ist eine häufige Ursache für Blacklist-Einträge. Die Spam-Bremse zählt bei der Annahme die Empfänger je Login, Client-IP und Absenderadresse in der letzten Stunde. Sie löst aus, wenn es mehr sind als das Dreifache der stärksten Stunde, die dieser Absender in den letzten 14 Tagen hatte, frühestens ab 500 (beides einstellbar). Wer noch nie verschickt hat, darf also bis 500 Empfänger je Stunde.
+
+| Einstellung | Wirkung |
+|---|---|
+| Nur warnen (Standard) | Alarm, sonst nichts. Dieselbe Quelle wird höchstens alle sechs Stunden gemeldet. |
+| Login und Absenderadresse sperren | Automatische Sperre für die Sperrdauer (Standard 60 Minuten), bei IPs nur eine Warnung. Sinnvoll, wenn hinter einer IP viele Absender stehen. |
+| Login, Absenderadresse und IP sperren | wie oben, auch IPs |
+| Aus | keine Prüfung |
+
+Gesperrte Absender bekommen `450 4.7.1`, eine vorläufige Ablehnung: Mailserver versuchen es später erneut, es geht nichts verloren, solange die Sperre kürzer ist als deren Frist. Schon angenommene Mails werden noch zugestellt. Einträge der Art "Ausnahmen" lösen nie aus; Mails von NetworkBox Domains zählen nicht mit. Das gilt auch, wenn jemand mit gestohlenem Passwort eine solche Domain als Absender benutzt. Die eigenen Alarm-Mails und der Loadbalancer selbst werden nie gesperrt. Von Hand sperrst du Absender unter "Spam-Bremse" oder direkt in der Verursacher-Liste. Nach einer Freigabe von Hand bleibt der Absender mindestens eine Stunde frei.
+
+### Alarme und Wochenbericht
+
+Unter Einstellungen, Tab "Alarme & Spam-Bremse". Gemeldet werden, zusätzlich zu Relay-Wechsel und Spam-Bremse:
+
+| Alarm | wann |
+|---|---|
+| Kein Relay erreichbar | nach einer Minute |
+| Relay auf einer Blacklist | sofort, auch für Relays in Reserve, mit den auffälligsten Absendern |
+| Warteschlange voll | ab 500 Mails für fünf Minuten, auf dem Loadbalancer und mit Agent auf jedem Relay |
+| Viele unzustellbare Mails | ab 10 % einer Stunde und mindestens 50 Stück |
+| Anbieter lehnt ein Relay ab | sofort (nur mit Agent) |
+| Agent meldet sich nicht | nach 15 Minuten |
+
+Ist ein Problem fünf Minuten vorbei, kommt eine Entwarnung. Alarme gehen per E-Mail und zusätzlich an einen Webhook (Slack, Microsoft Teams, Telegram oder eigene Adresse per JSON). Den Webhook solltest du einrichten: Fallen alle Relays aus, bleibt die Alarm-Mail in der Warteschlange liegen, der Webhook kommt trotzdem an. Der Webhook überträgt die Alarmtexte, also auch Absenderadressen und Relay-Namen, an den jeweiligen Dienst. Die gespeicherte Adresse bzw. das Bot-Token zeigt das Dashboard nicht wieder an; in Datenbank und Backup steht sie im Klartext. Nicht zustellbare Alarme versucht der Dienst zwei Tage lang erneut. Dass der Loadbalancer selbst ausfällt, kann er nicht melden, das muss eine externe Überwachung tun.
+
+Der Wochenbericht kommt montags ab 8 Uhr per E-Mail: Mengen im Vergleich zur Vorwoche, Anteil und Ausfälle je Relay, Blacklist-Einträge, Annahme bei den Empfängern, stärkste Absenderdomains, Fälle der Spam-Bremse.
+
 ### Benachrichtigung bei Relay-Wechsel
 
-Unter Einstellungen, Tab "Verteilung & Prüfungen", "Benachrichtigung per E-Mail" trägst du eine Empfängeradresse ein (leer = keine Mails). Sobald sich ändert, welche Relays aktiv sind, geht eine Mail dorthin: welches Relay herausgefallen ist und warum (Blacklist mit Namen der Liste, nicht erreichbar, Sperre im Dashboard, gelöscht), welches nachgerückt ist und der Stand aller Relays. "Testmail senden" prüft den Weg.
+Unter Einstellungen, Tab "Alarme & Spam-Bremse", trägst du eine Empfängeradresse ein (leer = keine Mails). Sobald sich ändert, welche Relays aktiv sind, geht eine Mail dorthin: welches Relay herausgefallen ist und warum (Blacklist mit Namen der Liste, nicht erreichbar, Sperre im Dashboard, gelöscht), welches nachgerückt ist und der Stand aller Relays. "Testmail senden" prüft den Weg.
 
 - Absender ist `notify@<Hostname>` mit dem Hostnamen aus dem Tab "Server". Der SPF-Eintrag dieses Hostnamens sollte die öffentlichen IPs der Relays erlauben, sonst kann der Empfänger die Mail ablehnen oder als Spam einsortieren.
 - Die Mail geht etwa 15 bis 20 Sekunden nach dem Wechsel raus; mehrere Wechsel in dieser Zeit ergeben eine Mail. Auch Wechsel durch eine manuelle Sperre oder einen geänderten Anteil aktiver Relays werden gemeldet.
-- Sie läuft über die eigenen, dann aktiven Relays und erscheint deshalb in Statistik und Zustellungen. Ist kein Relay verfügbar, wartet sie in der Warteschlange und kommt erst danach an. Einen Totalausfall muss deshalb eine externe Überwachung melden.
-- Keine Mail gibt es, wenn ein Reserve-Relay gelistet wird oder ausfällt oder wenn das letzte verfügbare Relay trotz Listung aktiv bleibt, denn dann wechselt nichts.
+- Sie läuft über die eigenen, dann aktiven Relays und erscheint deshalb in Statistik und Zustellungen. Ist kein Relay verfügbar, wartet sie in der Warteschlange und kommt erst danach an; ein Webhook meldet das trotzdem.
+- Einen Relay-Wechsel meldet der Dienst nicht, wenn ein Reserve-Relay gelistet wird oder ausfällt oder wenn das letzte verfügbare Relay trotz Listung aktiv bleibt, denn dann wechselt nichts.
 
 ### Abgelehnte Einlieferungen
 

@@ -101,6 +101,8 @@ def test_relay_tls_level(cfg, setting, want):
 def test_address_sanity_restrictions(cfg):
     p = render(cfg, [])
     assert p["smtpd_recipient_restrictions"] == \
+        f"check_client_access cidr:{cfg.postfix_dir}/blocked_ip, check_sasl_access texthash:{cfg.postfix_dir}/blocked_login, " \
+        f"check_sender_access texthash:{cfg.postfix_dir}/blocked_address, " \
         "check_recipient_access regexp:{{/[<>]/ REJECT invalid address}}"
     # Null-Absender <> (Bounces) muss durchgehen
     assert p["smtpd_sender_restrictions"] == \

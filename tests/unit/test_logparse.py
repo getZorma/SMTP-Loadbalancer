@@ -136,7 +136,7 @@ class TestQmgrAndSmtp:
     def test_from(self):
         ev = parse_line(sys_line("qmgr", f"{QID}: from=<bob@Example.COM>, size=1234, nrcpt=1 (queue active)"), NOW)
         assert ev == {"type": "from", "qid": QID, "sender_domain": "example.com",
-                      "sender": "bob@example.com", "size": 1234}
+                      "sender": "bob@example.com", "size": 1234, "nrcpt": 1, "ts": ev["ts"]}
 
     def test_from_empty_sender(self):
         ev = parse_line(sys_line("qmgr", f"{QID}: from=<>, size=2000, nrcpt=1 (queue active)"), NOW)

@@ -38,6 +38,18 @@ CREATE TABLE IF NOT EXISTS relay_history (
   detail TEXT NOT NULL DEFAULT '', start INTEGER NOT NULL, end INTEGER);
 CREATE INDEX IF NOT EXISTS relay_history_relay ON relay_history(relay_id, start);
 CREATE INDEX IF NOT EXISTS relay_history_open ON relay_history(relay_id) WHERE end IS NULL;
+-- Spam-Bremse (guard.py): angenommene Empfänger je 5 Minuten, Warnungen und Sperren
+CREATE TABLE IF NOT EXISTS intake (
+  slot INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (slot, kind, key)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS guard_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+  action TEXT NOT NULL, count INTEGER NOT NULL, usual INTEGER NOT NULL, limit_ INTEGER NOT NULL,
+  until INTEGER NOT NULL, released INTEGER NOT NULL, actor TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS guard_events_key ON guard_events(kind, key);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, channel TEXT NOT NULL, subject TEXT NOT NULL,
+  text TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL);
 -- Agenten auf den Relays (agents.py)
 CREATE TABLE IF NOT EXISTS agents (
   relay_id INTEGER PRIMARY KEY, token TEXT NOT NULL DEFAULT '', code TEXT NOT NULL DEFAULT '',
@@ -121,6 +133,16 @@ DEFAULT_SETTINGS = {
     "notify_email": "",
     "warmup_days": "3",           # so lange fährt ein freigegebenes Relay hoch (0 = sofort volle Last)
     "provider_avoid": "1",        # lehnt ein Anbieter ein Relay ab, dorthin andere Relays benutzen
+    "guard_mode": "warn",         # Spam-Bremse: warn, off, block (Login, Adresse), block_ip (auch IP)
+    "guard_min": "500",           # Empfänger je Stunde, darunter passiert nie etwas
+    "guard_factor": "3",          # Vielfaches der stärksten Stunde der letzten 14 Tage
+    "guard_block_min": "60",
+    "guard_ignore": "",
+    "alert_listed": "1",
+    "alert_queue": "500",         # 0 = aus
+    "alert_bounce": "10",         # Prozent, 0 = aus
+    "weekly_report": "0",
+    "webhook_type": "", "webhook_url": "", "webhook_chat": "",
     "networkbox_domains": "",      # in den Domain-Ranglisten der Statistik ausgeblendet
 }
 
