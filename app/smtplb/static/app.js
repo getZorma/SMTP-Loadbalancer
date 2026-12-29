@@ -2669,7 +2669,7 @@
             h("span", { class: "hint", text: "Gesperrte Absender bekommen eine vorläufige Ablehnung (450). Beginne mit „Nur warnen“ und trage Massenversender als Ausnahme ein." })),
           gf.el, gm.el, gb.el,
           h("label", { class: "field span-all" }, h("span", { text: "Ausnahmen" }), ign,
-            h("span", { class: "hint", text: "Absenderadressen, Domains (*.example.com für Subdomains), Logins, IPs oder Netze, einer pro Zeile. Mails von NetworkBox Domains zählen nie mit." })))),
+            h("span", { class: "hint", text: "Domains (*.example.com für Subdomains), IPs, Netze (10.0.0.0/8), Absenderadressen oder Logins, eine pro Zeile. Passende Mails zählen gar nicht mit, auch nicht bei IP und Login. Mails von NetworkBox Domains zählen nie mit." })))),
         msg, h("div", { class: "form-actions" }, saveBtn));
       const err = formError("alarme", form, msg);
       const nums = [aq, abn, gf, gm, gb];
@@ -3355,7 +3355,7 @@
     const add = h("button", { type: "button", class: "btn btn-danger", onclick: async () => { if (await guardBlockDialog()) load(); } }, icon("lock"), "Absender sperren");
     main.append(pageHead("Spam-Bremse", "Wer gerade viel verschickt, und wer deshalb gewarnt oder gesperrt wurde", [adm(add)]), content);
     const act = (btn, title, fn) => { btn.addEventListener("click", busyButton(btn, async () => { try { await fn(); await load(); } catch (e) { toastErr(title, e); } })); return btn; };
-    let seq = 0;
+    let seq = 0, draft = "";      // angefangene Eingabe übersteht das Neuzeichnen
     async function load() {
       const my = ++seq;
       try {
@@ -3387,6 +3387,26 @@
           return h("li", null, h("span", { class: "name" }, x.key, h("span", { class: "sub", text: `· ${GKIND[x.kind]}${x.ignored ? " · Ausnahme" : ""}` })),
             h("span", { class: "total" }, `${num(x.count)} von ${num(x.limit)}`), bar);
         })) : empty("ok", "Kein Versand", "In der letzten Stunde wurde keine Mail angenommen."));
+      const saveIgnore = async (list) => { await api("PUT", "/api/settings", { guard_ignore: list }); };
+      const exInp = h("input", { name: "exception", value: draft, placeholder: "example.com, *.example.com, 192.0.2.10 oder 10.0.0.0/8", "aria-label": "Neue Ausnahme", autocomplete: "off", autocapitalize: "off", spellcheck: "false", maxlength: "320" });
+      exInp.addEventListener("input", () => { draft = exInp.value; });
+      const exBtn = h("button", { type: "submit", class: "btn" }, icon("plus"), "Hinzufügen");
+      const exErr = h("p", { class: "form-error", role: "alert", hidden: true });
+      const exForm = viewer() ? null : h("form", { class: "card-body", novalidate: true }, h("div", { class: "ex-add" }, exInp, exBtn), exErr);
+      if (exForm) exForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const add = exInp.value.split(/[\s,]+/).filter(Boolean);
+        if (!add.length) return;
+        exBtn.disabled = true;
+        try { await saveIgnore([...d.ignore, ...add]); draft = ""; exInp.value = ""; toast("ok", "Ausnahme eingetragen", add.join(", ")); await load(); $("input[name=exception]", content)?.focus(); }
+        catch (e) { exErr.textContent = e.message; exErr.hidden = false; exBtn.disabled = false; }
+      });
+      const except = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Ausnahmen" }), h("span", { class: "muted", text: "Domains und IPs, die nie auslösen" })),
+        exForm, d.ignore.length ? h("div", { class: "table-scroll" }, tableEl(["Eintrag", "Art", { t: "", cls: "r" }], d.ignore.map((x) => h("tr", null,
+          h("td", { class: "wrap", text: x }), h("td", { class: "nowrap", text: x.includes("@") ? "Absenderadresse" : x.startsWith("*.") ? "Subdomains" : x.includes("/") ? "Netz" : /^[\d.]+$/.test(x) || x.includes(":") ? "IP" : x.includes(".") ? "Domain" : "Login" }),
+          h("td", { class: "r nowrap" }, viewer() ? null : act(h("button", { type: "button", class: "btn btn-sm btn-ghost", "aria-label": `${x} entfernen` }, icon("trash"), "Entfernen"), "Entfernen fehlgeschlagen",
+            async () => { await saveIgnore(d.ignore.filter((y) => y !== x)); toast("ok", "Ausnahme entfernt", x); }))))))
+          : h("p", { class: "table-foot", text: "Noch keine Ausnahmen. NetworkBox Domains zählen ohnehin nicht mit." }));
       const past = d.events.filter((e) => !e.active);
       const log = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Bisherige Fälle" }), h("span", { class: "muted", text: "90 Tage" })),
         past.length ? h("div", { class: "table-scroll" }, tableEl(["Zeit", "Absender", "Verschickt", "Folge", { t: "", cls: "r" }], past.map((e) => h("tr", null,
@@ -3397,7 +3417,9 @@
           h("td", { class: "r nowrap" }, viewer() ? null : d.ignore.includes(e.key) ? h("span", { class: "faint", text: "Ausnahme" }) 
             : ignoreBtn(e.key), adm(blockBtn(e.kind, e.key)))))))
           : empty("shield", "Noch keine Auffälligkeiten", "Hier erscheinen Absender, die plötzlich viel mehr verschicken als sonst."));
-      setKids(content, note, act1, top, log);
+      const typing = document.activeElement && document.activeElement.name === "exception";
+      setKids(content, note, act1, top, except, log);
+      if (typing) { exInp.focus(); exInp.setSelectionRange(draft.length, draft.length); }
     }
     load();
     ctx.every(30000, load);

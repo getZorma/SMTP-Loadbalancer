@@ -1041,6 +1041,8 @@ def create_app(cfg, db, core) -> FastAPI:
                     + [f"{k}: {settings.show(k, a)} → {settings.show(k, b)}" for k, a, b in diffs]))
             settings.assign(cfg, diffs)
             cfg.notify_from = db.get("notify_from")
+            if "guard_ignore" in plain:
+                guard.release_ignored(db, cfg, who)
             # schreibt main.cf neu und lädt Postfix neu (inet_protocols: stop + start)
             core.reconcile()
             if core.postfix.start_failed and any(k == "inet_protocols" for k, _, _ in diffs):

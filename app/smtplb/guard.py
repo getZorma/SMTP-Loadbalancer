@@ -37,22 +37,9 @@ def _loopback(ip: str) -> bool:
         return False
 
 
-def count(db, boxed, ts: int, rcpts: int, sender: str, sender_domain: str, client: str, login: str):
-    """Eine angenommene Mail (logparse). Mails von NetworkBox Domains zählen nicht."""
-    if boxed(sender_domain):
-        return
-    slot = ts - ts % SLOT
-    for kind, key in (("login", login.lower()), ("ip", "" if login or _loopback(client) else client), ("address", sender)):
-        if key and KEY_RE.fullmatch(key):
-            db.x("INSERT INTO intake(slot,kind,key,count) VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET "
-                 "count=count+excluded.count", (slot, kind, key, rcpts))
-
-
-def ignored(db, cfg):
-    """-> Funktion (kind, key) -> ausgenommen?"""
-    entries = db.get("guard_ignore").split()
-    own = (cfg.notify_from or f"notify@{cfg.hostname}").lower()     # sonst kämen keine Alarme mehr an
-    dom, nets = domain_matcher(entries), []
+def exceptions(entries):
+    """Ausnahmen (Domains, *.Domains, Adressen, IPs, Netze, Logins) -> Funktion (kind, key) -> ausgenommen?"""
+    exact, dom, nets = set(entries), domain_matcher(entries), []
     for e in entries:
         try:
             nets.append(ipaddress.ip_network(e, strict=False))
@@ -60,16 +47,38 @@ def ignored(db, cfg):
             pass
 
     def match(kind, key):
-        if key in entries or kind == "address" and (key == own or dom(key.rpartition("@")[2])):
+        if not key:
+            return False
+        if key in exact or kind == "address" and dom(key.rpartition("@")[2]):
             return True
-        if kind == "ip":
-            try:
-                ip = ipaddress.ip_address(key)
-            except ValueError:
-                return True
-            return any(ip.version == n.version and ip in n for n in nets)
-        return False
+        if kind != "ip" or not nets:
+            return False
+        try:
+            ip = ipaddress.ip_address(key)
+        except ValueError:
+            return False
+        return any(ip.version == n.version and ip in n for n in nets)
     return match
+
+
+def count(db, boxed, ts: int, rcpts: int, sender: str, sender_domain: str, client: str, login: str, exempt=None):
+    """Eine angenommene Mail (logparse). Mails von NetworkBox Domains zählen nicht, ebenso Mails, auf die
+    eine Ausnahme passt: Eine ausgenommene Domain löst so auch bei ihrer IP und ihrem Login nichts aus."""
+    login = login.lower()
+    if boxed(sender_domain) or exempt and (exempt("address", sender) or exempt("ip", client) or exempt("login", login)):
+        return
+    slot = ts - ts % SLOT
+    for kind, key in (("login", login), ("ip", "" if login or _loopback(client) else client), ("address", sender)):
+        if key and KEY_RE.fullmatch(key):
+            db.x("INSERT INTO intake(slot,kind,key,count) VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET "
+                 "count=count+excluded.count", (slot, kind, key, rcpts))
+
+
+def ignored(db, cfg):
+    """-> Funktion (kind, key) -> ausgenommen?"""
+    match = exceptions(db.get("guard_ignore").split())
+    own = (cfg.notify_from or f"notify@{cfg.hostname}").lower()     # sonst kämen keine Alarme mehr an
+    return lambda kind, key: match(kind, key) or kind == "address" and key == own
 
 
 def parse_ignore(value) -> str:
@@ -77,8 +86,15 @@ def parse_ignore(value) -> str:
     for e in value if isinstance(value, list) else [None]:
         e = e.strip().lower() if isinstance(e, str) else ""
         if not KEY_RE.fullmatch(e):
-            raise ValueError("Ausnahmen der Spam-Bremse: ungültiger Eintrag")
-        out.append(e)
+            raise ValueError(f"Ausnahmen der Spam-Bremse: ungültiger Eintrag {e[:60]}")
+        if "/" in e or ":" in e or re.fullmatch(r"\d[\d.]*\.[\d.]*", e):
+            try:
+                e = str(ipaddress.ip_network(e, strict=False)) if "/" in e else str(ipaddress.ip_address(e))
+            except ValueError:
+                raise ValueError(f"Ausnahmen der Spam-Bremse: {e[:60]} ist keine IP-Adresse und kein Netz")
+        elif "*" in e and not re.fullmatch(r"\*\.[\w.-]+", e):
+            raise ValueError(f"Ausnahmen der Spam-Bremse: {e[:60]} ungültig, Platzhalter nur als *.example.com")
+        out.append(e.removeprefix("@"))
     if len(out) > 500:
         raise ValueError("Ausnahmen der Spam-Bremse: höchstens 500")
     return " ".join(dict.fromkeys(out))
@@ -162,6 +178,14 @@ def release(db, event_id: int, actor: str) -> bool:
     db.x("UPDATE guard_events SET released=? WHERE kind=? AND key=? AND released=0 AND until>?", (now, e["kind"], e["key"], now))
     db.audit(actor, "Absender freigegeben", f"{KINDS[e['kind']]} {e['key']}")
     return True
+
+
+def release_ignored(db, cfg, actor: str):
+    """Neue Ausnahme: dazu passende automatische Sperren sofort aufheben (von Hand gesetzte bleiben)"""
+    skip = ignored(db, cfg)
+    for e in db.q("SELECT * FROM guard_events WHERE action='block' AND actor='system' AND released=0 AND until>?", (int(time.time()),)):
+        if skip(e["kind"], e["key"]):
+            release(db, e["id"], actor)
 
 
 def blocks(db, now: int | None = None) -> dict:

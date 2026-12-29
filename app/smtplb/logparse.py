@@ -365,7 +365,7 @@ class Ingest:
             if pos is not None:
                 self.db.set("log_pos", pos)
             return 0
-        n, boxed = 0, None
+        n, boxed, exempt = 0, None, None
         with self.db.tx():
             relays = self.db.q("SELECT id, host, port, last_ip FROM relays")
             for ev in events:
@@ -381,8 +381,9 @@ class Ingest:
                     if not old or not old["sender_domain"]:
                         if boxed is None:
                             boxed = guard.domain_matcher(self.db.get("networkbox_domains").split())
+                            exempt = guard.exceptions(self.db.get("guard_ignore").split())
                         guard.count(self.db, boxed, ev["ts"], ev["nrcpt"], ev["sender"], ev["sender_domain"],
-                                    old["client"] if old else "", old["sasl_user"] if old else "")
+                                    old["client"] if old else "", old["sasl_user"] if old else "", exempt)
                     self.db.x("INSERT INTO queue_meta(qid,ts,sender_domain,sender,size) VALUES(?,?,?,?,?) "
                               "ON CONFLICT(qid) DO UPDATE SET sender_domain=excluded.sender_domain, "
                               "sender=excluded.sender, size=excluded.size",

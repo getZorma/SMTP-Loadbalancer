@@ -97,6 +97,31 @@ class TestCheck:
         assert guard.blocks(db, NOW)["ip"] == []
 
 
+class TestExceptionsAtIntake:
+    @pytest.mark.parametrize("entry", ["kunde.de", "192.0.2.0/24", "192.0.2.9", "max", "max@kunde.de"])
+    def test_matching_mail_counts_nowhere(self, db, entry):
+        """Eine ausgenommene Domain darf auch bei IP und Login nichts auslösen."""
+        db.set("guard_ignore", guard.parse_ignore([entry]))
+        def mail(q, sender, ip, login):
+            sasl = f", sasl_method=PLAIN, sasl_username={login}" if login else ""
+            return [f"2025-06-15T15:06:40+00:00 lb postfix/{p}[1]: {m}" for p, m in (
+                ("smtpd", f"{q}: client=c[{ip}]{sasl}"), ("qmgr", f"{q}: from=<{sender}>, size=5, nrcpt=9 (queue active)"))]
+        Ingest(db).process(mail("QQ11QQ", "Max@kunde.de", "192.0.2.9", "Max") + mail("QQ22QQ", "a@fremd.de", "198.51.100.1", ""), NOW)
+        assert {(r["kind"], r["key"]) for r in db.q("SELECT * FROM intake")} == {("ip", "198.51.100.1"), ("address", "a@fremd.de")}
+
+    def test_parse(self):
+        assert guard.parse_ignore(["10.1.2.3/8", "2001:DB8::1", "@Firma.de", "*.x.de", "max"]) == "10.0.0.0/8 2001:db8::1 firma.de *.x.de max"
+        for bad in ("10.0.0.0/99", "http://x.de", "1.2.3", "*", "a.*.de", "a b", ""):
+            with pytest.raises(ValueError):
+                guard.parse_ignore([bad])
+
+    def test_new_exception_lifts_automatic_blocks_only(self, api, app_env):
+        now = int(time.time())
+        guard.add(app_env.db, "address", "a@x.de", "block", now, "system"), guard.add(app_env.db, "address", "b@x.de", "block", now, "admin")
+        assert api.put("/api/settings", json={"guard_ignore": ["x.de"]}).status_code == 200
+        assert app_env.postfix.blocks["address"] == ["b@x.de"]
+
+
 def test_blocked_reply_in_log_is_classified():
     msg = ("NOQUEUE: reject: RCPT from c[192.0.2.9]: 450 4.7.1 <max@kunde.de>: Sender address rejected: Sending limit exceeded, "
            "temporarily blocked; from=<max@kunde.de> to=<a@b.de> proto=ESMTP helo=<x>")
