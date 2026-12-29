@@ -1621,3 +1621,31 @@ class TestRejections:
             plan = " ".join(r["detail"] for r in q("EXPLAIN QUERY PLAN " + sql, args))
             assert "SCAN" not in plan, (sql, plan)
             assert ("USING PRIMARY KEY (hour>?)" if "agg_reject" in sql else "deliveries_rejected") in plan, (sql, plan)
+
+
+class TestStaticCaching:
+    """Nach einem Update darf der Browser alte app.js/style.css nicht mit der neuen Seite mischen."""
+
+    def test_index_references_files_by_content_hash(self, monkeypatch):
+        import hashlib
+        import os
+        import re
+        real = os.path.join(os.path.dirname(web.__file__), "static")   # die echte Oberfläche
+        monkeypatch.setattr(web, "STATIC", real)
+        html = web.versioned_index()
+        refs = dict(re.findall(r'"/static/([\w.-]+)\?v=([0-9a-f]{12})"', html))
+        assert {"app.js", "style.css"} <= set(refs)
+        assert not re.search(r'"/static/[\w.-]+"', html)
+        for name, digest in refs.items():
+            with open(os.path.join(real, name), "rb") as f:
+                assert hashlib.sha256(f.read()).hexdigest()[:12] == digest
+
+    def test_index_not_cached(self, api):
+        r = api.get("/")
+        assert r.headers["cache-control"] == "no-cache" and r.headers["content-type"].startswith("text/html")
+
+    def test_static_files_are_revalidated(self, api):
+        r = api.get("/static/app.js")
+        assert r.headers["cache-control"] == "no-cache"
+        r2 = api.get("/static/app.js", headers={"If-None-Match": r.headers["etag"]})
+        assert r2.status_code == 304

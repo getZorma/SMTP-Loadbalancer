@@ -1,4 +1,5 @@
 """Dashboard: JSON-API + statische Oberfläche."""
+import hashlib
 import ipaddress
 import json
 import logging
@@ -9,7 +10,7 @@ import threading
 import time
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, auth, dnsbl, dovecot, settings
@@ -88,6 +89,16 @@ class _TooLarge(Exception):
     pass
 
 
+def versioned_index() -> str:
+    """index.html mit Inhalts-Hash an den /static/-Adressen: nach einem Update lädt der Browser
+    die neuen Dateien, statt alte aus dem Cache mit der neuen Seite zu mischen."""
+    def add_hash(m):
+        with open(os.path.join(STATIC, m[1]), "rb") as f:
+            return f'"/static/{m[1]}?v={hashlib.sha256(f.read()).hexdigest()[:12]}"'
+    with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
+        return re.sub(r'"/static/([\w.-]+)"', add_hash, f.read())
+
+
 def create_app(cfg, db, core) -> FastAPI:
     app = FastAPI(title="smtp-relay", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyLimit)
@@ -159,6 +170,8 @@ def create_app(cfg, db, core) -> FastAPI:
             "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
         if request.url.path.startswith("/api/"):
             resp.headers["Cache-Control"] = "no-store"
+        elif request.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache"      # immer per ETag nachfragen
         return resp
 
     # ---------- Anmeldung ----------
@@ -709,10 +722,11 @@ def create_app(cfg, db, core) -> FastAPI:
         return {"items": [dict(r) for r in db.q("SELECT * FROM audit ORDER BY id DESC LIMIT ?",
                                                 (min(max(limit, 1), 1000),))]}
 
+    index_html = versioned_index()
+
     @app.get("/")
     def index():
-        return FileResponse(os.path.join(STATIC, "index.html"),
-                            headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(index_html, headers={"Cache-Control": "no-cache"})
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
