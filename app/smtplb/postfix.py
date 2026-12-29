@@ -83,6 +83,8 @@ smtpd_recipient_restrictions = check_client_access cidr:{blocked_ip}, check_sasl
 smtpd_sender_restrictions = check_sender_access regexp:{{{{/^<>$$/ DUNNO}},{{/[<>]/ REJECT invalid address}}}}
 # ohne Relay (retry-Transport) annehmen und in die Warteschlange legen statt 450 beim RCPT
 smtpd_reject_unlisted_recipient = no
+# d= und s= jeder DKIM-Signatur protokollieren (domains.py), sonst wird nichts geprüft oder geändert
+header_checks = regexp:{{{{/^DKIM-Signature:.*[;[:space:]]d=([^;[:space:]]+).*[;[:space:]]s=([^;[:space:]]+)/ INFO dkim d=$$1 s=$$2}},{{/^DKIM-Signature:.*[;[:space:]]s=([^;[:space:]]+).*[;[:space:]]d=([^;[:space:]]+)/ INFO dkim d=$$2 s=$$1}}}}
 smtpd_tls_cert_file = {tls_cert}
 smtpd_tls_key_file = {tls_key}
 smtpd_tls_security_level = may

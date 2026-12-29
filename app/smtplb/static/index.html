@@ -41,6 +41,11 @@
         <span>Passwort</span>
         <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
       </label>
+      <label class="field" id="login-code-field" hidden>
+        <span>Code aus der Authenticator-App</span>
+        <input id="login-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="20" autocapitalize="off" spellcheck="false">
+        <span class="hint">Oder einer der Ersatzcodes.</span>
+      </label>
       <p id="login-error" class="form-error" role="alert" hidden></p>
       <button type="submit" class="btn btn-primary btn-block" id="login-submit">Anmelden</button>
       <p class="login-foot muted" id="login-version"></p>
@@ -63,6 +68,7 @@
         <a href="#/historie" data-view="historie"><span class="nav-ico" data-icon="history"></span><span>Relay-Historie</span></a>
         <a href="#/zustellungen" data-view="zustellungen"><span class="nav-ico" data-icon="list"></span><span>Zustellungen</span></a>
         <a href="#/endzustellung" data-view="endzustellung"><span class="nav-ico" data-icon="globe"></span><span>Endzustellung</span></a>
+        <a href="#/domains" data-view="domains"><span class="nav-ico" data-icon="key"></span><span>Domain-Prüfung</span></a>
         <a href="#/bremse" data-view="bremse"><span class="nav-ico" data-icon="shield"></span><span>Spam-Bremse</span></a>
         <a href="#/abgelehnt" data-view="abgelehnt"><span class="nav-ico" data-icon="ban"></span><span>Abgelehnt</span></a>
         <a href="#/warteschlange" data-view="warteschlange"><span class="nav-ico" data-icon="inbox"></span><span>Warteschlange</span><span class="nav-count" id="nav-queue" hidden></span></a>
@@ -73,6 +79,7 @@
         <div class="side-user">
           <span class="muted">Angemeldet als</span>
           <strong id="side-user"></strong>
+          <span class="muted" id="side-role" hidden>nur ansehen</span>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="logout">Abmelden</button>
         <span class="muted side-version" id="side-version"></span>

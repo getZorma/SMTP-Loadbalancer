@@ -1,4 +1,4 @@
-"""Einstiegspunkt: `python -m smtplb run | set-admin-password | get <name> | version`."""
+"""Einstiegspunkt: `python -m smtplb run | set-admin-password | reset-2fa [name] | get <name> | version`."""
 import logging
 import os
 import signal
@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from . import __version__, alerts, auth, config, dovecot, settings
+from . import __version__, alerts, auth, config, domains, dovecot, settings
 from .core import Core, label
 from .db import DB
 from .logparse import Tailer
@@ -110,6 +110,9 @@ def run():
         def resolver_loop():
             unbound.supervise(core.stop_event)
 
+        def domains_loop():
+            domains.loop(cfg, db, core.stop_event)
+
         def dovecot_loop():
             dove.supervise(core.stop_event)
 
@@ -117,7 +120,7 @@ def run():
         notifier = Notifier(cfg, db, core.stop_event)
         for fn in (core.health_loop, core.dnsbl_loop, core.maintenance_loop, tailer.run, notifier.run,
                    alerts.Alerts(cfg, db, core).run, watchdog,
-                   resolver_loop, dovecot_loop):
+                   resolver_loop, dovecot_loop, domains_loop):
             threading.Thread(target=fn, daemon=True, name=fn.__name__).start()
 
         # proxy_headers=False: uvicorn glaubt sonst X-Forwarded-For von 127.0.0.1 immer, egal was
@@ -145,6 +148,18 @@ def set_admin_password():
     print("Admin-Passwort gesetzt.")
 
 
+def reset_2fa(name: str | None):
+    """Zwei-Faktor ausschalten, wenn App und Ersatzcodes verloren sind (ohne Name: Haupt-Admin)"""
+    cfg = config.load()
+    db = DB(cfg.db_path)
+    key = "" if name is None else auth.find(db, settings.lookup(db, "admin_user"), name)
+    if key is None:
+        raise SystemExit(f"Benutzer {name} nicht gefunden")
+    auth.disable_totp(db, key)
+    db.audit("Konsole", "Zwei-Faktor ausgeschaltet", name or "Haupt-Admin")
+    print("Zwei-Faktor-Anmeldung ausgeschaltet.")
+
+
 GET_KEYS = (*settings.SETTINGS, "relays")
 
 
@@ -167,6 +182,8 @@ def main():
         run()
     elif cmd == "set-admin-password":
         set_admin_password()
+    elif cmd == "reset-2fa":
+        reset_2fa(sys.argv[2] if len(sys.argv) > 2 else None)
     elif cmd == "get":
         get(sys.argv[2] if len(sys.argv) > 2 else None)
     elif cmd == "version":

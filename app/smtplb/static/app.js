@@ -471,9 +471,13 @@
   // ====================================================================================
   const app = { me: null, view: null, ctx: null, statusTimer: null, relays: [] };
 
+  /** Zugang „nur ansehen“: der Server lehnt Änderungen ab, die Oberfläche zeigt die Knöpfe erst gar nicht */
+  const viewer = () => !!app.me && app.me.role === "viewer";
+  const adm = (node) => (viewer() ? null : node);
+
   const VIEWS = {};
   const VIEW_TITLES = {
-    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", endzustellung: "Endzustellung", bremse: "Spam-Bremse", abgelehnt: "Abgelehnt",
+    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", endzustellung: "Endzustellung", domains: "Domain-Prüfung", bremse: "Spam-Bremse", abgelehnt: "Abgelehnt",
     warteschlange: "Warteschlange", einstellungen: "Einstellungen", protokoll: "Protokoll",
   };
 
@@ -578,6 +582,8 @@
     $("#login-host").textContent = me.hostname || "";
     $("#login-version").textContent = me.version ? `Version ${me.version}` : "";
     $("#login-nopw").hidden = me.password_set !== false;
+    $("#login-code-field").hidden = true;
+    $("#login-code").value = "";
     const err = $("#login-error");
     err.hidden = !message;
     err.textContent = message || "";
@@ -599,6 +605,7 @@
     $("#side-host").textContent = app.me.hostname || "";
     $("#side-host").title = app.me.hostname || "";
     $("#side-user").textContent = app.me.user || "";
+    $("#side-role").hidden = !viewer();
     $("#side-version").textContent = app.me.version ? `Version ${app.me.version}` : "";
     route();
     startStatusPoll();
@@ -625,11 +632,21 @@
         err.hidden = false;
         return;
       }
+      const codeField = $("#login-code-field"), codeInp = $("#login-code");
+      if (!codeField.hidden && !codeInp.value.trim()) {
+        err.textContent = "Bitte den Code eingeben.";
+        err.hidden = false;
+        codeInp.focus();
+        return;
+      }
       err.hidden = true;
       btn.disabled = true;
       btn.replaceChildren(h("span", { class: "spinner" }), "Anmelden");
       try {
-        await api("POST", "/api/login", { username, password });
+        const r = await api("POST", "/api/login", { username, password, code: codeField.hidden ? "" : codeInp.value });
+        if (r.totp) { codeField.hidden = false; codeInp.value = ""; codeInp.focus(); return; }
+        codeField.hidden = true;
+        codeInp.value = "";
         $("#login-pass").value = "";
         await loadMe();
         if (!app.me.authenticated) throw new ApiError(0, "Anmeldung nicht übernommen – erlaubt der Browser Cookies für diese Seite?");
@@ -637,7 +654,7 @@
       } catch (ex) {
         err.textContent = ex.message;
         err.hidden = false;
-        $("#login-pass").select();
+        if (codeField.hidden) $("#login-pass").select(); else codeInp.select();
       } finally {
         btn.disabled = false;
         btn.textContent = "Anmelden";
@@ -671,7 +688,7 @@
     const checkBtn = h("button", { type: "button", class: "btn", title: "Erreichbarkeit und Blacklists aller Relays sofort prüfen" },
       icon("shield"), "Jetzt prüfen");
     const body = h("div", null, loading());
-    main.append(pageHead("Übersicht", status, [checkBtn]), body);
+    main.append(pageHead("Übersicht", status, [adm(checkBtn)]), body);
 
     const expanded = new Set();   // aufgeklappte Fehlertexte über Refresh hinweg
     let data = null, seq = 0;
@@ -847,7 +864,7 @@
         h("div", { class: "relay-head" },
           badge(STATE, r.state),
           h("div", { class: "relay-title" }, h("h3", { text: r.label }), meta.length ? h("div", { class: "relay-meta" }, meta) : null),
-          actions),
+          adm(actions)),
       ];
 
       if (r.state === "blocked") {
@@ -1230,7 +1247,7 @@
         } catch (e) { toastErr("Hinzufügen fehlgeschlagen", e); }
       }));
       const dlg = openInfo({
-        title: domain, body: box, action: hide,
+        title: domain, body: box, action: adm(hide),
         sub: `${kind === "sender" ? "Absenderadressen" : "Empfängeradressen"} · ${RANGES.find((r) => r[0] === state.range)[1]}${relayName ? " · " + relayName : ""}`,
       });
       ctx.onCleanup(() => dlg.close());
@@ -1972,7 +1989,7 @@
     const sub = h("span", null, "Mails, die noch nicht an ein Relay übergeben werden konnten");
     const head = h("div");
     const content = h("div", { class: "card" }, loading());
-    main.append(pageHead("Warteschlange", sub, [refreshBtn, flushBtn]), head, content);
+    main.append(pageHead("Warteschlange", sub, [refreshBtn, adm(flushBtn)]), head, content);
 
     let has = false, inflight = null, failing = false;
     function load() {
@@ -2048,10 +2065,11 @@
   // ====================================================================================
   const targetCount = (total, pct) => (total <= 0 ? 0 : Math.max(1, Math.ceil(total * Math.min(100, Math.max(1, pct)) / 100)));
 
-  const SETTINGS_TABS = [["server", "Server"], ["relays", "Relays"], ["pruefung", "Verteilung & Prüfungen"],
-    ["alarme", "Alarme & Spam-Bremse"], ["networkbox", "NetworkBox Domains"], ["benutzer", "SMTP-Benutzer"], ["passwort", "Admin-Passwort"]];
+  const ALL_TABS = [["server", "Server"], ["relays", "Relays"], ["pruefung", "Verteilung & Prüfungen"],
+    ["alarme", "Alarme & Spam-Bremse"], ["networkbox", "NetworkBox Domains"], ["benutzer", "SMTP-Benutzer"], ["passwort", "Zugang"]];
 
   VIEWS.einstellungen = (main, params, ctx) => {
+    const SETTINGS_TABS = viewer() ? ALL_TABS.filter((t) => t[0] === "passwort") : ALL_TABS;
     // ---------- Tabs: alle Bereiche bleiben im DOM (Eingaben überleben den Wechsel), der aktive steht als ?s= in der Adresse ----------
     const tabIds = SETTINGS_TABS.map((t) => t[0]);
     const tabs = {}, panels = {}, dots = {};
@@ -2106,7 +2124,7 @@
     ctx.onParams = (p) => { arrowRun = false; showTab(tabFrom(p)); };   // Zurück/Vor, Links
 
     // ---------- Formulare: Änderungsmarke am Tab, Fehleranzeige, Speichern ----------
-    const markDirty = (id, on) => { dots[id].hidden = !on; };
+    const markDirty = (id, on) => { if (dots[id]) dots[id].hidden = !on; };
 
     /** hält die Marke am Tab aktuell; Rückgabe: nach Änderungen per Programm selbst aufrufen */
     function watchDirty(id, form, isDirty) {
@@ -2167,10 +2185,11 @@
 
     const loadError = (e, retry) => h("div", { class: "card-body" }, errorBox(e, retry));
 
+    for (const [id] of ALL_TABS) if (!panels[id]) panels[id] = h("section");      // „nur ansehen“: gibt es, wird aber nicht gezeigt
     const secServer = panels.server, secRelays = panels.relays, secSettings = panels.pruefung,
       secUsers = panels.benutzer, secPw = panels.passwort, secBox = panels.networkbox, secAlarm = panels.alarme;
     main.append(pageHead("Einstellungen", "Gespeicherte Änderungen wirken sofort und werden im Protokoll vermerkt"),
-      tablist, h("div", { class: "settings" }, Object.values(panels)));
+      tablist, h("div", { class: "settings" }, tabIds.map((id) => panels[id])));
     showTab(tabFrom(params));
 
     let settings = null;
@@ -2845,6 +2864,92 @@
     const pwUserText = h("strong");
     function showPwUser() { pwUser.value = app.me.user || ""; pwUserText.textContent = app.me.user || "admin"; }
 
+    // ---------- Zwei-Faktor-Anmeldung (eigenes Konto) ----------
+    function twoFactorBox() {
+      const box = h("div", { class: "card-body section-top" });
+      const draw = () => {
+        const on = app.me.totp, left = app.me.codes_left;
+        const btn = h("button", { type: "button", class: `btn ${on ? "btn-danger" : ""}`, text: on ? "Ausschalten" : "Einrichten", onclick: on ? turnOff : setUp });
+        setKids(box, h("h2", { class: "legend-title", text: "Zwei-Faktor-Anmeldung" }),
+          h("p", null, on ? h("span", { class: "badge good badge-sm" }, icon("ok"), "eingeschaltet") : h("span", { class: "badge neutral badge-sm" }, icon("pause"), "ausgeschaltet"),
+            on ? ` Noch ${num(left)} ${left === 1 ? "Ersatzcode" : "Ersatzcodes"}.` : ""),
+          h("p", { class: "hint", text: "Bei der Anmeldung wird zusätzlich ein Code aus einer App abgefragt (z. B. Google Authenticator, Aegis, 1Password). Ein gestohlenes Passwort reicht dann nicht mehr." }), h("div", { class: "form-actions" }, btn));
+      };
+      const pwField = () => h("input", { type: "password", autocomplete: "current-password" });
+      async function setUp() {
+        const pw = pwField();
+        let s = null;
+        const ok = await openDialog({ title: "Zwei-Faktor-Anmeldung einrichten", submitLabel: "Weiter", body: [h("label", { class: "field" }, h("span", { text: "Aktuelles Passwort" }), pw)],
+          onSubmit: async () => { s = await api("POST", "/api/2fa/setup", { password: pw.value }); } });
+        if (!ok) return;
+        const code = h("input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: "10" });
+        let codes = null;
+        const ok2 = await openDialog({ title: "Mit der App scannen", submitLabel: "Einschalten", body: [
+          h("div", { class: "qr" }, h("img", { src: s.qr, alt: "QR-Code für die Authenticator-App", width: "220", height: "220" })),
+          h("p", { class: "hint" }, "Ohne Kamera diesen Schlüssel eintippen: ", h("code", { class: "cmd", text: s.secret.replace(/(.{4})/g, "$1 ").trim() })),
+          h("label", { class: "field" }, h("span", { text: "Code aus der App" }), code)],
+        onSubmit: async () => { codes = (await api("POST", "/api/2fa/enable", { code: code.value })).codes; } });
+        if (!ok2) return;
+        await openDialog({ title: "Ersatzcodes aufbewahren", noCancel: true, submitLabel: "Ich habe sie gespeichert", body: [
+          h("p", { text: "Damit kommst du hinein, wenn das Telefon weg ist. Jeder gilt einmal. Sie werden nur jetzt angezeigt." }),
+          h("pre", { class: "codes", text: codes.join("\n") }), h("button", { type: "button", class: "btn btn-sm", onclick: () => copyText(codes.join("\n")) }, icon("copy"), "Kopieren")] });
+        await loadMe();
+        toast("ok", "Zwei-Faktor-Anmeldung eingeschaltet");
+        if (ctx.alive) draw();
+      }
+      async function turnOff() {
+        const pw = pwField();
+        const ok = await openDialog({ title: "Zwei-Faktor-Anmeldung ausschalten?", submitLabel: "Ausschalten", submitClass: "btn-danger-solid",
+          body: [h("p", { text: "Danach reicht wieder das Passwort allein." }), h("label", { class: "field" }, h("span", { text: "Aktuelles Passwort" }), pw)],
+          onSubmit: () => api("POST", "/api/2fa/disable", { password: pw.value }).then(() => true) });
+        if (!ok) return;
+        await loadMe();
+        if (ctx.alive) draw();
+      }
+      draw();
+      return box;
+    }
+
+    // ---------- weitere Dashboard-Benutzer ----------
+    const ROLES = [["viewer", "Nur ansehen"], ["admin", "Administrator"]];
+    const roleName = (r) => (ROLES.find((x) => x[0] === r) || [r, r])[1];
+    const usersList = h("div");
+    async function loadUserList() {
+      try { const d = await api("GET", "/api/users"); if (ctx.alive) drawUsers(d); }
+      catch (e) { if (ctx.alive && e.status !== 401) setKids(usersList, loadError(e, loadUserList)); }
+    }
+    function userDialog(u) {
+      const name = h("input", { autocomplete: "off", autocapitalize: "off", spellcheck: "false", maxlength: "64" });
+      const role = selectEl(ROLES, u ? u.role : "viewer", () => {}, "Rolle");
+      const pw = h("input", { type: "password", autocomplete: "new-password" });
+      const reset = h("input", { type: "checkbox" });
+      const me = u && u.username === app.me.user;
+      return openDialog({ title: u ? `Benutzer ${u.username}` : "Benutzer anlegen", submitLabel: u ? "Speichern" : "Anlegen", body: [
+        u ? null : h("label", { class: "field" }, h("span", { text: "Benutzername" }), name),
+        me ? null : h("label", { class: "field" }, h("span", { text: "Rolle" }), role, h("span", { class: "hint", text: "„Nur ansehen“ sieht alles außer den Einstellungen und kann nichts ändern." })),
+        h("label", { class: "field" }, h("span", { text: u ? "Neues Passwort" : "Passwort" }), pw, h("span", { class: "hint", text: u ? "Leer lassen, um es nicht zu ändern." : "Mindestens 10 Zeichen. Der Benutzer kann es später selbst ändern." })),
+        u && u.totp ? h("label", { class: "check" }, reset, h("span", null, h("strong", { text: "Zwei-Faktor zurücksetzen" }), h("span", { class: "hint", text: "Wenn Telefon und Ersatzcodes verloren sind." }))) : null],
+      onSubmit: async () => {
+        if (u) await api("PUT", `/api/users/${encodeURIComponent(u.username)}`, { ...(me ? {} : { role: role.value }), ...(pw.value ? { password: pw.value } : {}), ...(reset.checked ? { reset_2fa: true } : {}) });
+        else await api("POST", "/api/users", { username: name.value.trim(), password: pw.value, role: role.value });
+        toast("ok", u ? "Benutzer gespeichert" : "Benutzer angelegt");
+        loadUserList();
+      } });
+    }
+    function drawUsers(d) {
+      const tf = (on) => (on ? h("span", { class: "badge good badge-sm" }, icon("ok"), "an") : h("span", { class: "faint", text: "aus" }));
+      setKids(usersList, h("div", { class: "card-head section-top" }, h("div", null, h("h2", { text: "Dashboard-Benutzer" }), h("span", { class: "muted", text: "Wer sich hier anmelden darf" })),
+        h("button", { type: "button", class: "btn btn-sm", onclick: () => userDialog(null) }, icon("plus"), "Benutzer anlegen")),
+      tableEl(["Benutzername", "Rolle", "Zwei-Faktor", { t: "", cls: "r" }], [
+        h("tr", null, h("td", { class: "host", text: d.main.username }), h("td", null, "Haupt-Admin"), h("td", null, tf(d.main.totp)), h("td", { class: "r" }, h("span", { class: "faint", text: "Name unter „Server“ änderbar" }))),
+        ...d.items.map((u) => h("tr", null, h("td", { class: "host", text: u.username }), h("td", null, roleName(u.role)), h("td", null, tf(u.totp)),
+          h("td", { class: "r nowrap" }, h("button", { type: "button", class: "btn btn-sm btn-ghost", onclick: () => userDialog(u) }, icon("edit"), "Bearbeiten"),
+            u.username === app.me.user ? null : h("button", { type: "button", class: "btn btn-sm btn-ghost", onclick: async () => {
+              if (!await confirmDialog({ title: "Benutzer löschen?", danger: true, confirmLabel: "Löschen", text: `${u.username} wird sofort abgemeldet und kann sich nicht mehr anmelden.` })) return;
+              try { await api("DELETE", `/api/users/${encodeURIComponent(u.username)}`); toast("ok", "Benutzer gelöscht", u.username); loadUserList(); } catch (e) { toastErr("Löschen fehlgeschlagen", e); }
+            } }, icon("trash"), "Löschen"))))]));
+    }
+
     function renderPw() {
       showPwUser();
       const cur = h("input", { type: "password", autocomplete: "current-password", name: "current" });
@@ -2870,16 +2975,19 @@
         if (!ex) {
           app.me.authenticated = false;
           showLogin();
-          toast("ok", "Admin-Passwort geändert", "Bitte mit dem neuen Passwort anmelden.");
+          toast("ok", "Passwort geändert", "Bitte mit dem neuen Passwort anmelden.");
         } else if (ex.status !== 401) err.show(ex.message, ex.message.startsWith("Aktuelles Passwort") ? cur : null);
       });
       setKids(secPw, h("div", { class: "card-head" },
         h("p", { class: "muted" }, "Zugang zu diesem Dashboard für ", pwUserText,
-          ". Nach der Änderung werden alle Sitzungen beendet – auch diese. Danach mit dem neuen Passwort anmelden.")), form);
+          ". Nach einer Passwortänderung werden alle Sitzungen dieses Kontos beendet, auch diese.")),
+        h("h2", { class: "legend-title sub-title", text: "Passwort" }), form, twoFactorBox(), usersList);
       watchDirty("passwort", form, () => !!(cur.value || nw.value || nw2.value));
     }
 
     renderPw();
+    if (viewer()) return;
+    loadUserList();
     loadRelays();
     loadSettings().then(() => loadUsers());   // danach: die Texte nennen den Submission-Port aus den Einstellungen
   };
@@ -2987,7 +3095,7 @@
           h("td", { class: "r", text: num(r.bounced) }),
           h("td", { class: "nowrap" }, r.flags.length ? r.flags.map((f) => [h("span", { class: `badge badge-sm ${f === "new" ? "neutral" : "warn"}` },
             icon(FLAGS[f][0]), f === "spike" ? `${NF1.format(r.factor)}-fach` : FLAGS[f][1]), " "]) : h("span", { class: "faint", text: "–" })),
-          h("td", { class: "r nowrap" }, r.name && block ? h("button", { type: "button", class: "btn btn-sm btn-ghost",
+          h("td", { class: "r nowrap" }, r.name && block && !viewer() ? h("button", { type: "button", class: "btn btn-sm btn-ghost",
             onclick: () => guardBlockDialog(r.sasl_user ? "login" : block, r.sasl_user || r.name) }, icon("lock"), "Sperren") : null)))))];
     }
     async function load() {
@@ -3072,7 +3180,7 @@
 
       const avoid = data.avoid.map((a) => h("div", { class: "notice notice-warn notice-row avoid-note" }, icon("warn"), h("div", null,
         h("strong", { text: `${a.provider}: ${label(a.relay_id)} wird gemieden bis ${fmtWhen(a.until)}. ` }), `Letzte Antwort: ${a.detail} `,
-        h("button", { type: "button", class: "link-btn", text: "Jetzt wieder versuchen", onclick: async () => {
+        viewer() ? null : h("button", { type: "button", class: "link-btn", text: "Jetzt wieder versuchen", onclick: async () => {
           try { await api("DELETE", `/api/avoid?${new URLSearchParams({ relay: a.relay_id, provider: a.provider })}`); toast("ok", "Wieder freigegeben", `${label(a.relay_id)} für ${a.provider}`); load(); }
           catch (e) { toastErr("Freigeben fehlgeschlagen", e); }
         } }))));
@@ -3136,6 +3244,89 @@
   };
 
   // ====================================================================================
+  // Ansicht: Domain-Prüfung (SPF, DKIM, DMARC der Absenderdomains)
+  // ====================================================================================
+  const DOM_ST = { ok: { label: "in Ordnung", cls: "good", icon: "ok" }, warn: { label: "unvollständig", cls: "warn", icon: "warn" },
+    bad: { label: "Problem", cls: "crit", icon: "xc" }, unknown: { label: "nicht prüfbar", cls: "neutral", icon: "info" }, open: { label: "noch nicht geprüft", cls: "neutral", icon: "clock" } };
+  VIEWS.domains = (main, params, ctx) => {
+    let filter = params.get("nur") === "problem" ? "problem" : "alle", q = "", data = null;
+    const content = h("div", { class: "card" }, loading());
+    const search = h("input", { type: "search", placeholder: "Domain suchen", "aria-label": "Domain suchen", autocomplete: "off" });
+    search.addEventListener("input", () => { q = search.value.trim().toLowerCase(); if (data) render(); });
+    main.append(pageHead("Domain-Prüfung", "Ob die Absenderdomains den Versand über die Relays erlauben. Fehlt das, landen Mails im Spam und der Ruf der Relays leidet."),
+      h("div", { class: "toolbar" }, segmented([["alle", "Alle"], ["problem", "Nur Probleme"]], filter, (v) => { filter = v; setParams(new URLSearchParams(v === "alle" ? {} : { nur: v })); if (data) render(); }, "Filter"),
+        h("div", { class: "search grow" }, icon("search"), search)), content);
+    async function load() {
+      try { const d = await api("GET", "/api/domains"); if (!ctx.alive) return; data = d; render(); }
+      catch (e) { if (ctx.alive && e.status !== 401) setKids(content, errorBox(e, load)); }
+    }
+    const stOf = (it) => (it.result ? it.result.status : "open");
+    const relayName = (id) => (data.relays.find((r) => String(r.id) === String(id)) || { label: `Relay ${id}` }).label;
+
+    function spfCell(r) {
+      if (r.error) return h("span", { class: "faint", text: "–" });
+      if (r.spf_error) return h("span", { class: "crit-text", text: "fehlerhaft" });
+      if (!r.spf_record) return h("span", { class: "crit-text", text: "fehlt" });
+      const v = Object.values(r.spf), bad = v.filter((x) => x !== "pass").length;
+      if (!v.length) return "vorhanden";
+      return bad ? h("span", { class: "crit-text", text: bad === v.length ? "kein Relay erlaubt" : `${bad} von ${v.length} Relays fehlen` }) : h("span", { class: "good-text", text: "alle Relays erlaubt" });
+    }
+    const dkimCell = (r) => (r.error ? h("span", { class: "faint", text: "–" }) : !r.dkim.length ? h("span", { class: "warn-text", text: "keine Signatur gesehen" })
+      : r.dkim.some((k) => !k.key) ? h("span", { class: "crit-text", text: "Schlüssel fehlt im DNS" }) : h("span", { class: "good-text", text: "signiert" }));
+    const dmarcCell = (r) => (r.error ? h("span", { class: "faint", text: "–" }) : r.dmarc.policy ? h("span", { class: "good-text", text: { none: "nur beobachten", quarantine: "Quarantäne", reject: "ablehnen" }[r.dmarc.policy] })
+      : h("span", { class: "warn-text", text: r.dmarc.error ? "fehlerhaft" : "fehlt" }));
+
+    function open(it) {
+      const box = h("div", { class: "agent-body" });
+      const again = h("button", { type: "button", class: "btn" }, icon("refresh"), "Neu prüfen");
+      again.addEventListener("click", busyButton(again, async () => {
+        try { it.result = (await api("POST", "/api/domains/check", { domain: it.domain })).result; it.ts = nowSec(); draw(); render(); } catch (e) { toastErr("Prüfung fehlgeschlagen", e); }
+      }));
+      const dlg = openInfo({ title: it.domain, sub: `${num(it.count)} Mails in den letzten ${data.days} Tagen`, body: box, action: adm(again) });
+      ctx.onCleanup(() => dlg.close());
+      function draw() {
+        const r = it.result;
+        if (!r) { setKids(box, h("p", { text: "Noch nicht geprüft. Neue Domains prüft der Dienst innerhalb von etwa 15 Minuten." })); return; }
+        if (r.error) { setKids(box, h("p", { text: r.error })); return; }
+        const missing = Object.entries(r.spf).filter(([, v]) => v !== "pass").map(([id]) => data.relays.find((x) => String(x.id) === id)).filter(Boolean);
+        const RES = { pass: "erlaubt", fail: "verboten (-all)", softfail: "nicht erlaubt (~all)", neutral: "nicht erwähnt", none: "kein Eintrag" };
+        const add = missing.map((x) => `ip4:${x.ip}`).join(" ");
+        setKids(box,
+          h("div", null, h("h3", { class: "culprit-title", text: "SPF: Welche Server dürfen verschicken?" }),
+            r.spf_error ? h("p", { class: "crit-text", text: r.spf_error }) : null,
+            h("ul", { class: "plain" }, Object.entries(r.spf).map(([id, v]) => h("li", null, h("span", { class: v === "pass" ? "good-text" : "crit-text", text: RES[v] || v }), `: ${relayName(id)}`))),
+            r.spf_record ? h("code", { class: "cmd", text: r.spf_record }) : null,
+            missing.length ? h("p", { class: "hint" }, r.spf_record ? "Im SPF-Eintrag ergänzen (vor „all“): " : "TXT-Eintrag anlegen, zusammen mit allen anderen Servern, die für diese Domain verschicken: ",
+              h("code", { class: "cmd", text: r.spf_record ? add : `v=spf1 ${add} ~all` })) : null),
+          h("div", null, h("h3", { class: "culprit-title", text: "DKIM: Sind die Mails signiert?" }),
+            r.dkim.length ? h("ul", { class: "plain" }, r.dkim.map((k) => h("li", null, h("span", { class: k.key ? "good-text" : "crit-text", text: k.key ? "Schlüssel gefunden" : "Schlüssel fehlt" }), `: ${k.selector}._domainkey.${k.domain}, zuletzt gesehen ${rel(k.seen)}`)))
+              : h("p", { text: "In den Mails war noch keine Signatur dieser Domain zu sehen. Das ist in Ordnung, wenn erst das Relay signiert. Sonst sollte der einliefernde Server signieren." })),
+          h("div", null, h("h3", { class: "culprit-title", text: "DMARC: Was gilt für gefälschte Mails?" }),
+            r.dmarc.record ? h("code", { class: "cmd", text: `_dmarc.${r.dmarc.at}: ${r.dmarc.record}` }) : h("p", null, r.dmarc.error ? `${r.dmarc.error}. ` : "Kein Eintrag. Google und Yahoo verlangen ihn von Massenversendern. Zum Anfang reicht: ", h("code", { class: "cmd", text: `_dmarc.${it.domain} TXT "v=DMARC1; p=none"` }))),
+          h("p", { class: "hint", text: `Stand ${fmtWhen(it.ts)}. Ausgewertet wird die technische Absenderdomain (Return-Path); die sichtbare Absenderadresse kann abweichen.` }));
+      }
+      draw();
+    }
+
+    function render() {
+      const items = data.items.filter((it) => (filter === "alle" || stOf(it) === "bad") && (!q || it.domain.includes(q)));
+      if (!data.items.length) { setKids(content, empty("key", "Noch keine Absenderdomains", `Hier erscheinen die Domains, über die in den letzten ${data.days} Tagen verschickt wurde.`)); return; }
+      const rows = items.map((it) => {
+        const r = it.result;
+        return h("tr", { class: "clickable", onclick: () => open(it) },
+          h("td", { class: "wrap" }, h("button", { type: "button", class: "open-btn", "aria-haspopup": "dialog" }, h("span", { text: it.domain }), icon("chevron"))),
+          h("td", { class: "r", text: num(it.count) }), h("td", { class: "nowrap" }, badge(DOM_ST, stOf(it), true)),
+          ...(r ? [spfCell(r), dkimCell(r), dmarcCell(r)] : ["–", "–", "–"]).map((x) => h("td", null, x)));
+      });
+      setKids(content, rows.length ? h("div", { class: "table-scroll tall" }, tableEl(["Domain", { t: "Mails", cls: "r" }, "Ergebnis", "SPF", "DKIM", "DMARC"], rows)) : empty("ok", "Nichts gefunden", q ? "Keine Domain passt zur Suche." : "Bei keiner Domain gibt es ein Problem."),
+        data.relays.length ? null : h("p", { class: "table-foot", text: "Für kein Relay ist eine öffentliche IP bekannt, SPF lässt sich deshalb nicht prüfen. Trage sie unter Einstellungen, Relays ein." }),
+        h("div", { class: "table-foot", text: `${num(items.length)} von ${num(data.items.length)} Domains, letzte ${data.days} Tage, täglich geprüft. NetworkBox Domains sind ausgenommen.` }));
+    }
+    load();
+    ctx.every(60000, load);
+  };
+
+  // ====================================================================================
   // Ansicht: Spam-Bremse
   // ====================================================================================
   const GKIND = { login: "Login", ip: "Client-IP", address: "Absenderadresse" };
@@ -3158,7 +3349,7 @@
   VIEWS.bremse = (main, params, ctx) => {
     const content = h("div", { class: "stack" }, loading());
     const add = h("button", { type: "button", class: "btn btn-danger", onclick: async () => { if (await guardBlockDialog()) load(); } }, icon("lock"), "Absender sperren");
-    main.append(pageHead("Spam-Bremse", "Wer gerade viel verschickt, und wer deshalb gewarnt oder gesperrt wurde", [add]), content);
+    main.append(pageHead("Spam-Bremse", "Wer gerade viel verschickt, und wer deshalb gewarnt oder gesperrt wurde", [adm(add)]), content);
     const act = (btn, title, fn) => { btn.addEventListener("click", busyButton(btn, async () => { try { await fn(); await load(); } catch (e) { toastErr(title, e); } })); return btn; };
     let seq = 0;
     async function load() {
@@ -3182,7 +3373,7 @@
         h("div", { class: "table-scroll" }, tableEl(["Absender", "Bis", "Grund", { t: "", cls: "r" }], active.map((e) => h("tr", null,
           h("td", { class: "wrap" }, e.key, h("span", { class: "sub", text: GKIND[e.kind] })), h("td", { class: "nowrap", text: fmtWhen(e.until) }),
           h("td", { class: "wrap", text: e.count ? `${num(e.count)} Empfänger in einer Stunde, üblich höchstens ${num(e.usual)}` : `von Hand (${e.actor})` }),
-          h("td", { class: "r nowrap" }, act(h("button", { type: "button", class: "btn btn-sm" }, icon("unlock"), "Freigeben"), "Freigeben fehlgeschlagen",
+          h("td", { class: "r nowrap" }, viewer() ? null : act(h("button", { type: "button", class: "btn btn-sm" }, icon("unlock"), "Freigeben"), "Freigeben fehlgeschlagen",
             async () => { await api("POST", `/api/guard/${e.id}/release`); toast("ok", "Absender freigegeben", e.key); }))))))) : null;
       const top = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Letzte Stunde" }), h("span", { class: "muted", text: "angenommene Empfänger je Absender" })),
         d.top.length ? h("ul", { class: "rank guard-top" }, d.top.map((x) => {
@@ -3199,7 +3390,8 @@
           h("td", null, e.count ? [`${num(e.count)} in einer Stunde`, h("span", { class: "sub", text: `üblich höchstens ${num(e.usual)}` })] : h("span", { class: "faint", text: "–" })),
           h("td", { class: "nowrap" }, e.action === "warn" ? h("span", { class: "badge warn badge-sm" }, icon("warn"), "gewarnt")
             : h("span", { class: "badge neutral badge-sm" }, icon("unlock"), e.released ? "gesperrt, von Hand freigegeben" : "gesperrt, abgelaufen")),
-          h("td", { class: "r nowrap" }, d.ignore.includes(e.key) ? h("span", { class: "faint", text: "Ausnahme" }) : ignoreBtn(e.key), blockBtn(e.kind, e.key))))))
+          h("td", { class: "r nowrap" }, viewer() ? null : d.ignore.includes(e.key) ? h("span", { class: "faint", text: "Ausnahme" }) 
+            : ignoreBtn(e.key), adm(blockBtn(e.kind, e.key)))))))
           : empty("shield", "Noch keine Auffälligkeiten", "Hier erscheinen Absender, die plötzlich viel mehr verschicken als sonst."));
       setKids(content, note, act1, top, log);
     }
@@ -3237,7 +3429,7 @@
 
     const ACT = {
       "gesperrt": "lock", "freigegeben": "unlock", "nicht erreichbar": "warn", "wieder erreichbar": "ok",
-      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "Absender gesperrt": "lock", "Absender freigegeben": "unlock", "Spam-Bremse: Warnung": "warn", "Alarm verschickt": "mail", "Anbieter gemieden": "ban", "Anbieter wieder freigegeben": "ok", "Agent verbunden": "ok", "hochgefahren": "ok",
+      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "Absender gesperrt": "lock", "Absender freigegeben": "unlock", "Spam-Bremse: Warnung": "warn", "Alarm verschickt": "mail", "Wochenbericht verschickt": "mail", "Zwei-Faktor eingeschaltet": "shield", "Zwei-Faktor ausgeschaltet": "warn", "Anbieter gemieden": "ban", "Anbieter wieder freigegeben": "ok", "Agent verbunden": "ok", "hochgefahren": "ok",
       "Benachrichtigung verschickt": "mail", "Testmail verschickt": "mail",
     };
     function render() {

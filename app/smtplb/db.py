@@ -38,6 +38,16 @@ CREATE TABLE IF NOT EXISTS relay_history (
   detail TEXT NOT NULL DEFAULT '', start INTEGER NOT NULL, end INTEGER);
 CREATE INDEX IF NOT EXISTS relay_history_relay ON relay_history(relay_id, start);
 CREATE INDEX IF NOT EXISTS relay_history_open ON relay_history(relay_id) WHERE end IS NULL;
+-- weitere Dashboard-Benutzer (auth.py); der Haupt-Admin steht in settings
+CREATE TABLE IF NOT EXISTS dash_users (
+  username TEXT PRIMARY KEY, hash TEXT NOT NULL, role TEXT NOT NULL, created INTEGER NOT NULL,
+  totp TEXT NOT NULL DEFAULT '', totp_pending TEXT NOT NULL DEFAULT '', totp_step INTEGER NOT NULL DEFAULT 0,
+  codes TEXT NOT NULL DEFAULT '[]');
+-- SPF, DKIM, DMARC der Absenderdomains (domains.py)
+CREATE TABLE IF NOT EXISTS dkim_seen (
+  domain TEXT NOT NULL, selector TEXT NOT NULL, ts INTEGER NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (domain, selector)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS domain_checks (domain TEXT PRIMARY KEY, ts INTEGER NOT NULL, result TEXT NOT NULL);
 -- Spam-Bremse (guard.py): angenommene Empfänger je 5 Minuten, Warnungen und Sperren
 CREATE TABLE IF NOT EXISTS intake (
   slot INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, count INTEGER NOT NULL,
@@ -152,6 +162,7 @@ MIGRATIONS = [
     ("relays", "size_limit", "INTEGER NOT NULL DEFAULT 0"),
     # schonendes Hochfahren: 0 = aus, -1 = beginnt, sobald das Relay aktiv wird, sonst Beginn
     ("relays", "warm", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "username", "TEXT NOT NULL DEFAULT ''"),     # leer = Haupt-Admin
     ("sessions", "created", "INTEGER NOT NULL DEFAULT 0"),
     ("queue_meta", "counted", "INTEGER NOT NULL DEFAULT 0"),
     ("queue_meta", "sender", "TEXT NOT NULL DEFAULT ''"),

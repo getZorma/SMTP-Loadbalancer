@@ -342,6 +342,16 @@ def main():
     wait_delivered(base, 2)
     check(any(t_["kind"] == "address" and t_["count"] >= 40 for t_ in g["top"]), "Versand der letzten Stunde je Absender gezählt")
 
+    # 3a3) DKIM-Signaturen durchlaufender Mails werden erkannt (Postfix header_checks), die Mail bleibt unverändert
+    base = counts()
+    code, _ = smtp_try("dkim@absender-test.example", "x@empfaenger-test.example", body=(
+        b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;\r\n\td=Absender-Test.example; s=sel2024; h=from;\r\n\tbh=abc=; b=def\r\n"
+        b"Subject: dkim\r\n\r\nx\r\n"))
+    seen = "import sqlite3;print(sqlite3.connect('/data/db/smtplb.sqlite').execute('SELECT domain,selector,count FROM dkim_seen').fetchall())"
+    got = wait_for(lambda: "sel2024" in (o := docker("exec", C, "python3", "-c", seen).stdout) and o.strip(), 15, "DKIM-Signatur im Log")
+    check(code == 250 and got == "[('absender-test.example', 'sel2024', 1)]", f"DKIM-Signatur erkannt: {got}")
+    wait_delivered(base, 1)
+
     # 3b) relay_tls: Fake-Relays können kein STARTTLS -> "encrypt" stellt zurück (kein Bounce)
     api("PUT", "/api/settings", {"relay_tls": "encrypt"})
     pc = docker("exec", C, "postconf", "-h", "smtp_tls_security_level").stdout.strip()

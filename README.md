@@ -222,7 +222,7 @@ Die übrigen Tabs, ebenfalls in der Datenbank gespeichert:
 | Alarme & Spam-Bremse | Empfängeradresse und Webhook für Alarme, Schwellen, Wochenbericht, Spam-Bremse mit Ausnahmen. |
 | NetworkBox Domains | Domains, die in den Ranglisten der Statistik ausgeblendet werden (siehe [NetworkBox Domains](#networkbox-domains)). |
 | SMTP-Benutzer | Zugänge für Port 587. |
-| Admin-Passwort | Passwort für das Dashboard. |
+| Zugang | Passwort und Zwei-Faktor-Anmeldung des eigenen Kontos, weitere Dashboard-Benutzer (siehe [Dashboard-Benutzer und Zwei-Faktor](#dashboard-benutzer-und-zwei-faktor)). |
 
 **Startwerte.** Die Umgebungsvariablen in der letzten Spalte übernimmt der Dienst beim Start nur für Einstellungen, für die in der Datenbank noch kein Wert steht: aus der Umgebungsvariablen, wenn sie gesetzt und nicht leer ist, sonst den Standard. Danach wird die Umgebungsvariable ignoriert, die Datenbank gilt. `RELAYS` wirkt nur beim allerersten Start. Ein ungültiger Startwert verhindert den Start nicht: Der Dienst schreibt eine Warnung ins Log (`./setup.sh logs`) und übernimmt die gültigen Einträge einer Liste (auch bei `RELAYS`) bzw. bei der Mailgröße die nächste erlaubte Grenze, sonst den Standard; `setup.sh` nennt den Wert, der stattdessen gilt. Bei `install` prüft `setup.sh` die Startwerte vorher und lehnt ungültige ab. `setup.sh` legt diese Werte nur für den ersten Start in `.env` ab und entfernt sie danach wieder (siehe [setup.sh – Befehle](#setupsh--befehle)).
 
@@ -302,17 +302,18 @@ sudo chmod 600 data/tls/key.pem
 
 ## Dashboard
 
-Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat zehn Bereiche, dazu "Abmelden":
+Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat elf Bereiche, dazu "Abmelden":
 
 - **Übersicht**: Zustandsbanner (mit Hinweis und Link zu den Einstellungen, wenn noch kein Relay angelegt ist oder außer dem Server selbst niemand einliefern darf, weil es weder erlaubte Netze noch SMTP-Benutzer gibt), alle Relays mit Zustand (aktiv, standby, gesperrt, nicht erreichbar), Hinweis bei Notbetrieb ("aktiv trotz Sperre", "wird aber weiter benutzt"), Lastanteil (Anteil an den erfolgreichen Übergaben der letzten Stunde bzw. 24 Stunden), Zahl der zurückgestellten Zustellversuche und Bounces, angekündigte Höchstgröße (SIZE), Blacklist-Ergebnis, Ergebnis des letzten SMTP-Tests und letzter Fehler. Hier sperrst du Relays (mit Begründung und optionalem Ablaufdatum) und gibst sie wieder frei. "Jetzt prüfen" startet Erreichbarkeitstest und Blacklist-Abfrage sofort.
 - **Statistik**: Verlauf und Ranglisten für 24 Stunden, 7, 30 oder 90 Tage: Last je Relay, Absenderdomains, Empfängerdomains, einliefernde Clients (IP und Login). Ein Klick auf eine Domain öffnet ein Fenster mit den einzelnen E-Mail-Adressen dieser Domain (höchstens die 500 häufigsten); dort lässt sich die Domain auch ausblenden (siehe [NetworkBox Domains](#networkbox-domains)). Auf ein Relay einschränkbar (die Clients-Liste gibt es nur gesamt).
 - **Relay-Historie**: wann welches Relay aktiv, gesperrt, nicht erreichbar oder gelistet war, und wer davor auffällig verschickt hat (siehe [Relay-Historie und Verursacher](#relay-historie-und-verursacher)).
 - **Zustellungen**: einzelne Zustellversuche mit Status, Relay, Domains, Client und Antwort des Relays. Filter nach Status und Relay. Die Suche findet Teile von Domains, Client-IP, Login, Queue-ID und Antworttext, auch bei abgelehnten Einlieferungen: Wer eine fehlende Mail sucht, findet sie hier auch dann, wenn sie nicht angenommen wurde. Ohne Suche fehlen die Ablehnungen in der Liste, damit viele davon die Zustellungen nicht verdrängen.
 - **Endzustellung**: ob Gmail, Microsoft und andere die Mails wirklich annehmen, und die Warteschlange auf jedem Relay (siehe [Agent auf den Relays](#agent-auf-den-relays)).
+- **Domain-Prüfung**: ob SPF, DKIM und DMARC der Absenderdomains zum Versand über die Relays passen (siehe [Domain-Prüfung](#domain-prüfung)).
 - **Spam-Bremse**: wer in der letzten Stunde wie viel verschickt hat, Warnungen und Sperren (siehe [Spam-Bremse](#spam-bremse)).
 - **Abgelehnt**: Einlieferungen, die der Loadbalancer nicht angenommen hat, mit Grund (siehe [Abgelehnte Einlieferungen](#abgelehnte-einlieferungen)).
 - **Warteschlange**: aktuelle Mails in der Postfix-Warteschlange (Domains, Grund der Verzögerung). "Jetzt zustellen" stößt einen Zustellversuch für alle sofort an.
-- **Einstellungen**: sieben Tabs. "Server" (Hostname, erlaubte Netze, maximale Mailgröße, IP-Protokolle, vertraute Proxys, Admin-Benutzername; die Ports und die Dashboard-Adresse aus `.env` nur zur Ansicht), "Relays", "Verteilung & Prüfungen", "Alarme & Spam-Bremse", "NetworkBox Domains", "SMTP-Benutzer" und "Admin-Passwort" (siehe [Einstellungen im Dashboard](#einstellungen-im-dashboard)).
+- **Einstellungen**: sieben Tabs. "Server" (Hostname, erlaubte Netze, maximale Mailgröße, IP-Protokolle, vertraute Proxys, Admin-Benutzername; die Ports und die Dashboard-Adresse aus `.env` nur zur Ansicht), "Relays", "Verteilung & Prüfungen", "Alarme & Spam-Bremse", "NetworkBox Domains", "SMTP-Benutzer" und "Zugang" (eigenes Passwort, Zwei-Faktor-Anmeldung, Dashboard-Benutzer; siehe [Einstellungen im Dashboard](#einstellungen-im-dashboard)).
 - **Protokoll**: Verlauf aller Änderungen (Sperren, Freigaben, automatische Aktivierungen, Anmeldungen, fehlgeschlagene Anmeldungen), die letzten 200 oder 1000 Einträge, filterbar.
 
 **Zählweise.** "Zugestellt" und "unzustellbar" zählen je Empfänger. "Zurückgestellt" zählt zurückgestellte Zustellversuche: Jeder erneute Versuch derselben Mail wird wieder gezählt (eine Mail, die viermal scheitert und dann ankommt, ergibt vier zurückgestellte Versuche und eine Zustellung). Eine Mail, die bis zum Ende der Frist (5 Tage) nicht zugestellt werden konnte, zählt einmal als unzustellbar. Das Volumen zählt jede Mail einmal, auch bei mehreren Empfängern. Abgelehnte Einlieferungen zählen in der Statistik nicht unter den vom Client behaupteten Domains; Gründe und Clients zeigt die Ansicht "Abgelehnt".
@@ -355,6 +356,29 @@ Ergebnisse von Mails, die nicht über den Loadbalancer kamen (auch Bounces, die 
 Liste interner Report-Domains, die in der Statistik unter Absenderdomains und Empfängerdomains nicht erscheinen sollen. Hinzufügen: in der Statistik auf die Domain klicken, "Zu NetworkBox Domains hinzufügen". Bearbeiten: Einstellungen, Tab "NetworkBox Domains", eine Domain pro Zeile (höchstens 2000). `example.com` blendet genau diese Domain aus, `*.example.com` alle ihre Subdomains (nicht `example.com` selbst).
 
 Ausgeblendet wird nur in diesen beiden Ranglisten, andere Domains rücken nach. Verlauf, Summen, Clients, Relays und "Zustellungen" enthalten die Mails weiterhin. Ein Hinweis in der Statistik nennt, wie viele Domains und Vorgänge im gewählten Zeitraum ausgeblendet sind. Gezählt wird unverändert weiter: Wer eine Domain von der Liste nimmt, sieht auch ihre früheren Zahlen wieder.
+
+### Dashboard-Benutzer und Zwei-Faktor
+
+Unter Einstellungen, Tab "Zugang", legst du weitere Benutzer an. "Administrator" darf alles, "Nur ansehen" sieht alle Ansichten außer den Einstellungen und kann nichts ändern (das prüft der Server, nicht nur die Oberfläche). Der Haupt-Admin aus der Installation bleibt immer bestehen; nur sein Passwort setzt `./setup.sh passwd` zurück.
+
+Jeder Benutzer kann für sich die Zwei-Faktor-Anmeldung einschalten: QR-Code mit einer Authenticator-App scannen, Code bestätigen, die acht Ersatzcodes aufbewahren. Jeder Code gilt nur einmal. Voraussetzung ist eine richtig gehende Uhr auf Server und Telefon. Sind Telefon und Ersatzcodes verloren, setzt ein Administrator sie zurück, beim Haupt-Admin die Konsole:
+
+```bash
+docker exec smtp-relay smtplb reset-2fa            # Haupt-Admin
+docker exec smtp-relay smtplb reset-2fa lena       # anderer Benutzer
+```
+
+Die Schlüssel für die Zwei-Faktor-Codes liegen in der Datenbank und damit auch im Backup.
+
+### Domain-Prüfung
+
+Für jede Absenderdomain der letzten sieben Tage (die 300 stärksten, ohne NetworkBox Domains) prüft der Dienst einmal täglich im DNS:
+
+- **SPF**: Darf jedes Relay mit seiner Versand-IP für diese Domain verschicken? Fehlt eins, nennt das Dashboard den Eintrag, der zu ergänzen ist. Geprüft werden alle Relays mit bekannter öffentlicher IPv4-Adresse, auch die in Reserve: Fällt ein Relay aus, übernehmen sie.
+- **DKIM**: Selektoren stehen nur in den Mails. Postfix schreibt deshalb Domain und Selektor jeder durchlaufenden Signatur ins Log, der Dienst prüft, ob der Schlüssel dazu im DNS steht. Signiert erst das Relay, ist hier keine Signatur zu sehen; das ist dann kein Fehler. Ob die Signatur selbst gültig ist, wird nicht geprüft.
+- **DMARC**: Gibt es einen Eintrag für die Domain oder die übergeordnete?
+
+Ausgewertet wird die technische Absenderdomain (Envelope, Return-Path), nicht die sichtbare "Von"-Adresse. SPF-Einträge mit Makros kann die Prüfung nicht auswerten und meldet sie als fehlerhaft, obwohl sie gültig sein können.
 
 ### Spam-Bremse
 

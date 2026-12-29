@@ -1,5 +1,7 @@
 """Dashboard: JSON-API + statische Oberfläche."""
+import base64
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -9,12 +11,14 @@ import smtplib
 import sqlite3
 import threading
 import time
+import urllib.parse
 
+import segno
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, agents, alerts, auth, dnsbl, dovecot, guard, history, notify, settings
+from . import __version__, agents, alerts, auth, dnsbl, domains, dovecot, guard, history, notify, settings
 from .guard import domain_matcher
 from .logparse import CLIENT_BUCKETS, DOMAIN_RE, REASONS, SERVICES
 from .config import parse_ip, valid_host
@@ -40,6 +44,7 @@ INT_SETTINGS = {
 }
 CHOICE_SETTINGS = {"relay_tls": tuple(TLS_LEVELS), "guard_mode": guard.MODES}
 MAX_BODY = 64 * 1024
+OWN_PATHS = ("/api/password", "/api/2fa/setup", "/api/2fa/enable", "/api/2fa/disable")
 NETWORKBOX_MAX = 2000        # Domains in der Liste „NetworkBox Domains“
 
 
@@ -165,11 +170,22 @@ def create_app(cfg, db, core) -> FastAPI:
         return ip
 
     def user(request: Request) -> str:
-        if not auth.check_session(db, request.cookies.get(COOKIE)):
+        key = auth.session_key(db, request.cookies.get(COOKIE))
+        acc = auth.account(db, key) if key is not None else None
+        if not acc:
             raise HTTPException(401, "Nicht angemeldet")
         if request.method != "GET" and request.headers.get("x-requested-with") != "smtplb":
             raise HTTPException(403, "Ungültige Anfrage")
-        return cfg.admin_user
+        # „Nur ansehen“: außer am eigenen Zugang darf nichts geändert werden
+        if acc["role"] != "admin" and request.method != "GET" and request.url.path not in OWN_PATHS:
+            raise HTTPException(403, "Dieser Zugang darf nur ansehen")
+        request.state.key, request.state.role = key, acc["role"]
+        return key or cfg.admin_user
+
+    def admin(request: Request, who: str = Depends(user)) -> str:
+        if request.state.role != "admin":
+            raise HTTPException(403, "Nur für Administratoren")
+        return who
 
     def check_relay_param(relay):
         if relay is not None and not 0 <= relay < 2**63:
@@ -205,9 +221,12 @@ def create_app(cfg, db, core) -> FastAPI:
 
     @app.get("/api/me")
     def me(request: Request):
-        authed = auth.check_session(db, request.cookies.get(COOKIE))
+        key = auth.session_key(db, request.cookies.get(COOKIE))
+        acc = auth.account(db, key) if key is not None else None
+        authed = acc is not None
         return {"authenticated": authed, "password_set": auth.has_admin_password(db),
-                "user": cfg.admin_user if authed else None,
+                "user": (key or cfg.admin_user) if authed else None, "role": acc["role"] if acc else None,
+                "totp": bool(acc["totp"]) if acc else None, "codes_left": len(acc["codes"]) if acc and acc["totp"] else None,
                 "version": __version__, "hostname": cfg.hostname}
 
     @app.post("/api/login")
@@ -216,17 +235,23 @@ def create_app(cfg, db, core) -> FastAPI:
         # Versuch zählt schon vor der (teuren) Prüfung – auch bei parallelen Anfragen
         if not auth.begin_attempt(ip):
             raise HTTPException(429, "Zu viele Fehlversuche. Bitte in 10 Minuten erneut versuchen.")
-        ok_user = str(body.get("username", "")) == cfg.admin_user
-        ok_pw = auth.verify_admin(db, str(body.get("password", "")))
-        if not (ok_user and ok_pw):
+        key = auth.find(db, cfg.admin_user, str(body.get("username", "")))
+        if not auth.verify(db, key, str(body.get("password", ""))):
             db.audit(f"? ({ip})", "Anmeldung fehlgeschlagen")
             raise HTTPException(401, "Benutzername oder Passwort falsch")
+        if auth.account(db, key)["totp"]:
+            code = str(body.get("code") or "")
+            if not code:
+                return {"ok": False, "totp": True}      # Passwort stimmt, zweiter Faktor fehlt
+            if not auth.check_second(db, key, code):
+                db.audit(f"? ({ip})", "Anmeldung fehlgeschlagen", f"{key or cfg.admin_user}: Zwei-Faktor-Code falsch")
+                raise HTTPException(401, "Der Code ist falsch oder schon benutzt")
         auth.clear_fails(ip)
-        token = auth.create_session(db)
+        token = auth.create_session(db, key)
         secure = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
         response.set_cookie(COOKIE, token, max_age=auth.SESSION_TTL, httponly=True,
                             samesite="strict", secure=secure, path="/")
-        db.audit(cfg.admin_user, "angemeldet", ip)
+        db.audit(key or cfg.admin_user, "angemeldet", ip)
         return {"ok": True}
 
     @app.post("/api/logout")
@@ -237,13 +262,118 @@ def create_app(cfg, db, core) -> FastAPI:
 
     @app.post("/api/password")
     def password(request: Request, body: dict = Body(...), who: str = Depends(user)):
-        if not auth.verify_admin(db, str(body.get("current", ""))):
-            raise HTTPException(400, "Aktuelles Passwort falsch")
+        confirm(request, body.get("current"))
         try:
-            auth.set_admin_password(db, str(body.get("new", "")))
+            auth.set_password(db, request.state.key, str(body.get("new", "")))
         except ValueError as e:
             raise HTTPException(400, str(e))
         db.audit(who, "Passwort geändert")
+        return {"ok": True}
+
+    def confirm(request: Request, password):
+        """Passwort des angemeldeten Kontos erneut prüfen, mit derselben Bremse wie die Anmeldung"""
+        slot = "confirm " + (request.state.key or "")
+        if not auth.begin_attempt(slot):
+            raise HTTPException(429, "Zu viele Fehlversuche. Bitte in 10 Minuten erneut versuchen.")
+        if not auth.verify(db, request.state.key, str(password or "")):
+            raise HTTPException(400, "Aktuelles Passwort falsch")
+        auth.clear_fails(slot)
+
+    # ---------- Zwei-Faktor-Anmeldung (eigenes Konto) ----------
+    @app.post("/api/2fa/setup")
+    def totp_setup(request: Request, body: dict = Body(...), who: str = Depends(user)):
+        confirm(request, body.get("password"))
+        if auth.account(db, request.state.key)["totp"]:
+            raise HTTPException(400, "Zwei-Faktor-Anmeldung ist schon eingeschaltet")
+        secret = auth.begin_totp(db, request.state.key)
+        name = urllib.parse.quote(f"smtp-relay {cfg.hostname}")
+        uri = f"otpauth://totp/{name}:{urllib.parse.quote(who)}?secret={secret}&issuer={name}"
+        svg = io.BytesIO()
+        segno.make(uri, error="m").save(svg, kind="svg", scale=5, border=3, light="#ffffff")
+        return {"secret": secret, "qr": "data:image/svg+xml;base64," + base64.b64encode(svg.getvalue()).decode()}
+
+    @app.post("/api/2fa/enable")
+    def totp_enable(request: Request, body: dict = Body(...), who: str = Depends(user)):
+        codes = auth.enable_totp(db, request.state.key, str(body.get("code") or ""))
+        if codes is None:
+            raise HTTPException(400, "Der Code stimmt nicht. Geht die Uhr des Telefons richtig?")
+        db.audit(who, "Zwei-Faktor eingeschaltet")
+        return {"codes": codes}
+
+    @app.post("/api/2fa/disable")
+    def totp_disable(request: Request, body: dict = Body(...), who: str = Depends(user)):
+        confirm(request, body.get("password"))
+        auth.disable_totp(db, request.state.key)
+        db.audit(who, "Zwei-Faktor ausgeschaltet")
+        return {"ok": True}
+
+    # ---------- Dashboard-Benutzer ----------
+    def dash_user(name: str) -> str:
+        key = name.strip().lower()
+        if not db.one("SELECT 1 FROM dash_users WHERE username=?", (key,)):
+            raise HTTPException(404, "Benutzer nicht gefunden")
+        return key
+
+    def role_of(body: dict) -> str:
+        if body.get("role") not in auth.ROLES:
+            raise HTTPException(400, "Rolle ungültig")
+        return body["role"]
+
+    @app.get("/api/users")
+    def users(who: str = Depends(admin)):
+        return {"main": {"username": cfg.admin_user, "totp": bool(db.get("admin_totp"))},
+                "items": [{"username": r["username"], "role": r["role"], "created": r["created"], "totp": bool(r["totp"])}
+                          for r in db.q("SELECT * FROM dash_users ORDER BY username")]}
+
+    @app.post("/api/users")
+    def user_add(body: dict = Body(...), who: str = Depends(admin)):
+        name, role = str(body.get("username") or "").strip().lower(), role_of(body)
+        if not USER_RE.match(name):
+            raise HTTPException(400, "Benutzername ungültig (Kleinbuchstaben, Ziffern, . _ @ + -)")
+        if name == cfg.admin_user.lower():
+            raise HTTPException(409, "Dieser Name gehört dem Haupt-Admin")
+        try:
+            h = auth.hash_password(str(body.get("password") or ""))
+            db.x("INSERT INTO dash_users(username,hash,role,created) VALUES(?,?,?,?)", (name, h, role, int(time.time())))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Benutzer existiert bereits")
+        db.audit(who, "Dashboard-Benutzer angelegt", f"{name} ({role})")
+        return {"ok": True}
+
+    @app.put("/api/users/{name}")
+    def user_edit(name: str, body: dict = Body(...), who: str = Depends(admin)):
+        key, done = dash_user(name), []
+        h = None
+        if body.get("password"):
+            try:
+                h = auth.hash_password(str(body["password"]))
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        if "role" in body:
+            if key == who:
+                raise HTTPException(400, "Die eigene Rolle lässt sich nicht ändern")
+            auth.update(db, key, role=role_of(body))
+            done.append(f"Rolle {body['role']}")
+        if h:
+            auth.update(db, key, hash=h)
+            db.x("DELETE FROM sessions WHERE username=?", (key,))
+            done.append("neues Passwort")
+        if body.get("reset_2fa"):
+            auth.disable_totp(db, key)
+            done.append("Zwei-Faktor zurückgesetzt")
+        db.audit(who, "Dashboard-Benutzer geändert", f"{key}: {', '.join(done) or 'nichts'}")
+        return {"ok": True}
+
+    @app.delete("/api/users/{name}")
+    def user_delete(name: str, who: str = Depends(admin)):
+        key = dash_user(name)
+        if key == who:
+            raise HTTPException(400, "Das eigene Konto lässt sich nicht löschen")
+        db.x("DELETE FROM dash_users WHERE username=?", (key,))
+        db.x("DELETE FROM sessions WHERE username=?", (key,))
+        db.audit(who, "Dashboard-Benutzer gelöscht", key)
         return {"ok": True}
 
     # ---------- Übersicht ----------
@@ -650,6 +780,18 @@ def create_app(cfg, db, core) -> FastAPI:
                           for r in rows],
                 "detail_retention_days": db.get_int("detail_retention_days", 14)}
 
+    # ---------- SPF, DKIM, DMARC ----------
+    @app.get("/api/domains")
+    def domain_list(who: str = Depends(user)):
+        return domains.listing(db, int(time.time()))
+
+    @app.post("/api/domains/check")
+    def domain_check(body: dict = Body(...), who: str = Depends(user)):
+        d = str(body.get("domain") or "").strip().lower()
+        if not domains.NAME_RE.fullmatch(d) or not db.one("SELECT 1 FROM agg_hour WHERE sender_domain=? LIMIT 1", (d,)):
+            raise HTTPException(400, "Domain ungültig oder nicht unter den Absendern")
+        return {"result": domains.check(db, dnsbl.make_resolver(cfg.dns_port)[0], d, domains.relay_ips(db))}
+
     # ---------- Relay-Historie, Verursacher ----------
     @app.get("/api/history")
     def relay_history(range: str = "30d", who: str = Depends(user)):
@@ -817,6 +959,8 @@ def create_app(cfg, db, core) -> FastAPI:
             server = settings.parse_changes(body)
         except ValueError as e:
             raise HTTPException(400, str(e))
+        if db.one("SELECT 1 FROM dash_users WHERE username=?", (str(server.get("admin_user", "")).lower(),)):
+            raise HTTPException(400, "Admin-Benutzername: Es gibt schon einen Dashboard-Benutzer mit diesem Namen")
         plain = {}
         for k, (lo, hi) in INT_SETTINGS.items():
             if k in body:

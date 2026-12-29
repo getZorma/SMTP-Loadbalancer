@@ -273,7 +273,7 @@ class TestLogin:
         verified, gate = [], threading.Event()
         real = auth.verify_admin
 
-        def slow(db, pw):
+        def slow(db, pw, h=None):
             verified.append(pw)
             gate.wait(5)
             return real(db, pw)

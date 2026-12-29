@@ -18,6 +18,8 @@ QID = r"(?P<qid>[0-9A-Za-z]{6,})"
 CLIENT_RE = re.compile(rf"^{QID}: client=(?P<host>[^\[]*)\[(?P<ip>[^\]]+)\]"
                        r"(?:.*?sasl_username=(?P<sasl>[^,\s]+))?")
 FROM_RE = re.compile(rf"^{QID}: from=<(?P<from>[^>]*)>, size=(?P<size>\d+), nrcpt=(?P<nrcpt>\d+)")
+DKIM_RE = re.compile(rf"^{QID}: info: header DKIM-Signature: .*: dkim d=(?P<d>[A-Za-z0-9._-]{{1,253}}) "
+                     r"s=(?P<s>[A-Za-z0-9._-]{1,200})$", re.S)
 EXPIRED_RE = re.compile(rf"^{QID}: from=<(?P<from>[^>]*)>, status=expired, returned to sender")
 TO_RE = re.compile(rf"^{QID}: to=<(?P<to>[^>]*)>,(?: orig_to=<[^>]*>,)? relay=(?P<relay>[^,]+),"
                    r".*? delay=(?P<delay>[\d.]+),.*? dsn=(?P<dsn>[\d.]+), status=(?P<status>\w+)"
@@ -173,6 +175,9 @@ def parse_line(line: str, now=None) -> dict | None:
         if c:
             return {"type": "client", "qid": c["qid"], "client": c["ip"], "sasl_user": c["sasl"] or ""}
         return _smtpd_reject(m, msg, now)
+    if prog == "cleanup":
+        k = DKIM_RE.match(msg)
+        return {"type": "dkim", "ts": parse_ts(m, now), "domain": k["d"].lower().strip("."), "selector": k["s"].lower()} if k else None
     if prog == "qmgr":
         f = FROM_RE.match(msg)
         if f:
@@ -383,6 +388,12 @@ class Ingest:
                               "sender=excluded.sender, size=excluded.size",
                               (ev["qid"], int(now or time.time()), ev["sender_domain"], ev["sender"],
                                ev["size"]))
+                elif t == "dkim":
+                    # wer einliefert, wählt d= und s=: Tabelle begrenzen
+                    if not self.db.x("UPDATE dkim_seen SET ts=?, count=count+1 WHERE domain=? AND selector=?",
+                                     (ev["ts"], ev["domain"], ev["selector"])).rowcount:
+                        self.db.x("INSERT INTO dkim_seen(domain,selector,ts,count) SELECT ?,?,?,1 "
+                                  "WHERE (SELECT COUNT(*) FROM dkim_seen)<5000", (ev["domain"], ev["selector"], ev["ts"]))
                 elif t == "removed":
                     self.db.x("DELETE FROM queue_meta WHERE qid=?", (ev["qid"],))
                 elif t == "delivery":
