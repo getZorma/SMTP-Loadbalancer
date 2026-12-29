@@ -332,11 +332,11 @@
   }
 
   /** Modales Fenster nur zum Ansehen (Esc, Schließen oder Klick daneben). -> <dialog> */
-  function openInfo({ title, sub, body }) {
+  function openInfo({ title, sub, body, action }) {
     const close = h("button", { type: "button", class: "btn", text: "Schließen", onclick: () => dlg.close() });
     const dlg = h("dialog", { class: "wide", "aria-label": title },
       h("div", { class: "dlg" }, h("h2", { class: "wrap", text: title }), h("p", { class: "dlg-sub", text: sub }),
-        body, h("div", { class: "form-actions" }, close)));
+        body, h("div", { class: "form-actions" }, action || null, close)));
     dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
     dlg.addEventListener("close", () => dlg.remove());
     document.body.appendChild(dlg);
@@ -1169,7 +1169,10 @@
         ["Empfängerdomains", realDomains(data.recipients), "rcpt"],
       ];
       const grid = h("div", { class: "stats-grid" });
-      for (const [title, items, kind] of lists) grid.appendChild(rankCard(title, items, kind));
+      const nb = data.networkbox;
+      const hiddenIn = { sender: nb.senders, rcpt: nb.recipients };
+      for (const [title, items, kind] of lists) grid.appendChild(rankCard(title, items, kind, null, hiddenIn[kind].domains));
+      if (nb.listed) parts.push(networkboxNote(nb));
       grid.appendChild(state.relay
         ? rankCard("Einliefernde Clients", [], "client", "Für ein einzelnes Relay nicht verfügbar – Clients werden nur gesamt gezählt.")
         : rankCard("Einliefernde Clients", data.clients, "client"));
@@ -1178,13 +1181,34 @@
       setKids(content, ...parts);
     }
 
+    /** Hinweis über den Ranglisten: was dort fehlt und dass Summen und Verlauf es mitzählen */
+    function networkboxNote(nb) {
+      const part = (x, one, many) => (x.domains ? `${num(x.domains)} ${x.domains === 1 ? one : many} (${num(x.total)} ${x.total === 1 ? "Vorgang" : "Vorgänge"})` : null);
+      const what = [part(nb.senders, "Absenderdomain", "Absenderdomains"), part(nb.recipients, "Empfängerdomain", "Empfängerdomains")].filter(Boolean);
+      return h("div", { class: "notice notice-row nb-note", role: "note" }, icon("eye"), h("div", null,
+        h("strong", { text: "NetworkBox Domains sind ausgeblendet. " }),
+        what.length ? `In diesem Zeitraum: ${what.join(" und ")}. In Summen und Verlauf sind sie enthalten. `
+          : `In diesem Zeitraum gab es dazu keine Vorgänge (${num(nb.listed)} ${nb.listed === 1 ? "Domain" : "Domains"} auf der Liste). `,
+        goLink("#/einstellungen?s=networkbox", "Liste bearbeiten")));
+    }
+
     /** Fenster mit den einzelnen Adressen einer Domain, gleicher Zeitraum und gleiches Relay wie die Statistik */
     function openAddresses(domain, kind) {
       tip.hide();
       const box = h("div", { class: "addr-box" }, loading());
       const relayName = state.relay ? (app.relays.find((r) => String(r.id) === state.relay) || {}).label || `Relay ${state.relay}` : "";
+      const hide = h("button", { type: "button", class: "btn" }, icon("plus"), "Zu NetworkBox Domains hinzufügen");
+      hide.title = "Blendet die Domain bei Absender- und Empfängerdomains aus";
+      hide.addEventListener("click", busyButton(hide, async () => {
+        try {
+          await api("POST", "/api/networkbox-domains", { add: [domain] });
+          toast("ok", "Zu NetworkBox Domains hinzugefügt", `${domain} ist jetzt ausgeblendet. Rückgängig unter Einstellungen, NetworkBox Domains.`);
+          dlg.close();
+          if (ctx.alive) load();
+        } catch (e) { toastErr("Hinzufügen fehlgeschlagen", e); }
+      }));
       const dlg = openInfo({
-        title: domain, body: box,
+        title: domain, body: box, action: hide,
         sub: `${kind === "sender" ? "Absenderadressen" : "Empfängeradressen"} · ${RANGES.find((r) => r[0] === state.range)[1]}${relayName ? " · " + relayName : ""}`,
       });
       ctx.onCleanup(() => dlg.close());
@@ -1214,12 +1238,16 @@
       fetchList();
     }
 
-    function rankCard(title, items, kind, unavailable) {
+    function rankCard(title, items, kind, unavailable, hidden) {
       const card = h("section", { class: "card", "aria-label": title },
         h("div", { class: "card-head" }, h("h3", { text: title }),
           h("span", { class: "muted", text: items.length ? `Top ${items.length} nach Anzahl` : "" })));
       if (unavailable) { card.appendChild(empty("info", "Nicht verfügbar", unavailable)); return card; }
-      if (!items.length) { card.appendChild(empty("chart", "Keine Daten", "Im gewählten Zeitraum gibt es hier nichts anzuzeigen.")); return card; }
+      if (!items.length) {
+        card.appendChild(hidden ? empty("eye", "Alles ausgeblendet", "Im gewählten Zeitraum gibt es hier nur NetworkBox Domains.")
+          : empty("chart", "Keine Daten", "Im gewählten Zeitraum gibt es hier nichts anzuzeigen."));
+        return card;
+      }
       const nameOf = (it) => (it.name === "" || it.name == null ? "(leer)" : String(it.name));
       // „(bounce)“, „(unbekannt)“ sind Sammelnamen ohne Adressen
       const hasAddresses = (it) => (kind === "sender" || kind === "rcpt") && it.name && !it.name.startsWith("(");
@@ -1997,7 +2025,7 @@
   const targetCount = (total, pct) => (total <= 0 ? 0 : Math.max(1, Math.ceil(total * Math.min(100, Math.max(1, pct)) / 100)));
 
   const SETTINGS_TABS = [["server", "Server"], ["relays", "Relays"], ["pruefung", "Verteilung & Prüfungen"],
-    ["benutzer", "SMTP-Benutzer"], ["passwort", "Admin-Passwort"]];
+    ["networkbox", "NetworkBox Domains"], ["benutzer", "SMTP-Benutzer"], ["passwort", "Admin-Passwort"]];
 
   VIEWS.einstellungen = (main, params, ctx) => {
     // ---------- Tabs: alle Bereiche bleiben im DOM (Eingaben überleben den Wechsel), der aktive steht als ?s= in der Adresse ----------
@@ -2116,7 +2144,7 @@
     const loadError = (e, retry) => h("div", { class: "card-body" }, errorBox(e, retry));
 
     const secServer = panels.server, secRelays = panels.relays, secSettings = panels.pruefung,
-      secUsers = panels.benutzer, secPw = panels.passwort;
+      secUsers = panels.benutzer, secPw = panels.passwort, secBox = panels.networkbox;
     main.append(pageHead("Einstellungen", "Gespeicherte Änderungen wirken sofort und werden im Protokoll vermerkt"),
       tablist, h("div", { class: "settings" }, Object.values(panels)));
     showTab(tabFrom(params));
@@ -2204,9 +2232,9 @@
       setKids(secRelays, head, tableEl(["Hostname", { t: "Port", cls: "r" }, "Versand-IP", { t: "Max. Größe", cls: "r" }, "Zustand", { t: "", cls: "r" }], rows));
     }
 
-    // ---------- Laden (Server + Verteilung & Prüfungen) ----------
+    // ---------- Laden (Server, Verteilung & Prüfungen, NetworkBox Domains) ----------
     /** parts: welche Formulare neu gezeichnet werden – ungespeicherte Eingaben im anderen bleiben erhalten */
-    async function loadSettings(parts = ["server", "rest"], serverWarning) {
+    async function loadSettings(parts = ["server", "rest", "networkbox"], serverWarning) {
       try {
         const st = await api("GET", "/api/settings");
         if (!ctx.alive) return;
@@ -2215,9 +2243,11 @@
         const snd = secSettings.querySelector(".notify-sender");
         if (snd) snd.textContent = st.notify_sender;      // Hostname im Tab „Server“ geändert
         if (parts.includes("rest")) renderSettings();
+        if (parts.includes("networkbox")) renderNetworkbox(st.networkbox_domains || []);
       } catch (e) {
         if (!ctx.alive || e.status === 401) return;
-        const secs = [parts.includes("server") && secServer, parts.includes("rest") && secSettings].filter(Boolean);
+        const secs = [parts.includes("server") && secServer, parts.includes("rest") && secSettings,
+          parts.includes("networkbox") && secBox].filter(Boolean);
         const retry = () => { secs.forEach((el) => setKids(el, loading())); loadSettings(parts, serverWarning); };
         secs.forEach((el) => setKids(el, loadError(e, retry)));
       }
@@ -2486,6 +2516,41 @@
       setKids(secSettings, h("div", { class: "card-head" },
         h("p", { class: "muted", text: "Wie viele Relays gleichzeitig benutzt werden und wie sie überwacht werden." })), form);
       watchDirty("pruefung", form, () => Object.keys(changes()).length > 0);
+    }
+
+    // ---------- NetworkBox Domains ----------
+    function renderNetworkbox(saved) {
+      const area = h("textarea", { name: "networkbox_domains", rows: "14", spellcheck: "false", autocapitalize: "off", class: "mono",
+        placeholder: "report.example.com" });
+      area.value = saved.join("\n");
+      const saveBtn = h("button", { type: "submit", class: "btn btn-primary", text: "Liste speichern" });
+      const msg = h("p", { class: "form-error", role: "alert", hidden: true });
+      const form = h("form", { class: "card-body", novalidate: true },
+        h("label", { class: "field" }, h("span", { text: "Domains" }), area,
+          h("span", { class: "hint", text: "Eine Domain pro Zeile. Es zählt die genaue Domain, Subdomains bitte einzeln eintragen. In der Statistik geht es auch per Klick auf eine Domain." })),
+        msg, h("div", { class: "form-actions" }, saveBtn));
+      const err = formError("networkbox", form, msg);
+      /** nur die Änderung: was inzwischen anderswo hinzukam, bleibt erhalten */
+      function changes() {
+        const now = splitList(area.value).map((d) => d.toLowerCase().replace(/^@/, "").replace(/^\.+|\.+$/g, "") || d);
+        return { add: [...new Set(now)].filter((d) => !saved.includes(d)), remove: saved.filter((d) => !now.includes(d)) };
+      }
+      const changed = () => { const c = changes(); return c.add.length + c.remove.length > 0; };
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        err.clear();
+        if (!changed()) { toast("info", "Keine Änderungen", "Es wurde nichts geändert."); return; }
+        const ex = await saving(form, saveBtn, async () => {
+          const r = await api("POST", "/api/networkbox-domains", changes());
+          toast("ok", "NetworkBox Domains gespeichert", `${num(r.domains.length)} ${r.domains.length === 1 ? "Domain" : "Domains"} auf der Liste`);
+          if (ctx.alive) renderNetworkbox(r.domains);
+        });
+        if (!ex) refocusSave("networkbox");
+        else if (ex.status !== 401) err.show(ex.message, area);
+      });
+      setKids(secBox, h("div", { class: "card-head" },
+        h("p", { class: "muted", text: "Interne Report-Domains, die in der Statistik bei Absender- und Empfängerdomains ausgeblendet werden. Zustellung, Summen und Verlauf ändern sich dadurch nicht." })), form);
+      watchDirty("networkbox", form, changed);
     }
 
     // ---------- (d) SMTP-Benutzer ----------

@@ -1730,3 +1730,59 @@ class TestNotify:
 def test_api_announces_version(api, anon):
     assert api.get("/api/overview").headers["x-app-version"] == __version__
     assert anon.get("/api/overview").headers["x-app-version"] == __version__      # auch bei 401
+
+
+class TestNetworkboxDomains:
+    NOW = TestStats.NOW
+    clock = TestStats.clock
+    URL = "/api/networkbox-domains"
+
+    def test_requires_login(self, anon):
+        assert anon.post(self.URL, json={"add": ["a.org"]}).status_code == 401
+
+    def test_add_remove_normalized_and_audited(self, api, app_env):
+        r = api.post(self.URL, json={"add": [" @B.org. ", "a.org", "b.org", "[192.0.2.1]"]})
+        assert r.status_code == 200 and r.json()["domains"] == ["[192.0.2.1]", "a.org", "b.org"]
+        assert api.post(self.URL, json={"add": ["c.org"], "remove": ["a.org", "fehlt.org"]}).json()["domains"] == [
+            "[192.0.2.1]", "b.org", "c.org"]
+        assert api.get("/api/settings").json()["networkbox_domains"] == ["[192.0.2.1]", "b.org", "c.org"]
+        rows = app_env.db.q("SELECT detail FROM audit WHERE action='NetworkBox Domains geändert' ORDER BY id")
+        assert [r["detail"] for r in rows][-1] == "hinzugefügt: c.org; entfernt: a.org"
+        api.post(self.URL, json={"add": ["c.org"]})        # nichts geändert: kein Eintrag
+        assert len(app_env.db.q("SELECT 1 FROM audit WHERE action='NetworkBox Domains geändert'")) == 2
+
+    @pytest.mark.parametrize("bad", ["", "@", "x@a.org", "a b.org", "(bounce)", "http://a.org", "a,b", "a" * 256])
+    def test_invalid_changes_nothing(self, api, bad):
+        assert api.post(self.URL, json={"add": ["ok.org", bad]}).status_code == 400
+        assert api.get("/api/settings").json()["networkbox_domains"] == []
+
+    @pytest.mark.parametrize("body", [{"add": "a.org"}, {"add": [1]}, {"remove": {"a": 1}}])
+    def test_wrong_types(self, api, body):
+        assert api.post(self.URL, json=body).status_code == 400
+
+    def test_limit(self, api, monkeypatch):
+        monkeypatch.setattr(web, "NETWORKBOX_MAX", 2)
+        assert api.post(self.URL, json={"add": ["a.org", "b.org"]}).status_code == 200
+        assert api.post(self.URL, json={"add": ["c.org"]}).status_code == 400
+        assert api.post(self.URL, json={"add": ["c.org"], "remove": ["a.org"]}).status_code == 200
+
+    def test_hidden_from_both_lists_but_counted(self, api, app_env):
+        db, cur = app_env.db, self.NOW - self.NOW % 3600
+        for i in range(15):
+            agg(db, cur, "sent", 100, sender=f"r{i}.box", rcpt="x.org")
+        agg(db, cur, "sent", 3, sender="kunde.org", rcpt="r0.box")
+        agg(db, cur, "sent", 2, sender="sub.r0.box", rcpt="x.org", relay=2)
+        before = api.get("/api/stats").json()
+        assert before["networkbox"] == {"listed": 0, "senders": {"domains": 0, "total": 0},
+                                        "recipients": {"domains": 0, "total": 0}}
+        assert "kunde.org" not in [x["name"] for x in before["senders"]]
+        api.post(self.URL, json={"add": [f"r{i}.box" for i in range(15)] + ["nie.gesehen"]})
+        j = api.get("/api/stats").json()
+        assert [x["name"] for x in j["senders"]] == ["kunde.org", "sub.r0.box"]      # rücken nach
+        assert [x["name"] for x in j["recipients"]] == ["x.org"]
+        assert j["networkbox"] == {"listed": 16, "senders": {"domains": 15, "total": 1500},
+                                   "recipients": {"domains": 1, "total": 3}}
+        assert j["totals"] == before["totals"] and j["timeline"] == before["timeline"]
+        assert j["relays"] == before["relays"]
+        only = api.get("/api/stats", params={"relay": 2}).json()
+        assert only["networkbox"]["senders"] == {"domains": 0, "total": 0}

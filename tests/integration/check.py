@@ -286,6 +286,11 @@ def main():
         check(sum(i["sent"] for i in a["items"]) == want and a["unknown"] == 0
               and all(i["name"].endswith("@" + dom) for i in a["items"]), f"Adressen zu {dom}: {a['total']} Vorgänge, {a['addresses']} Adressen, {a['unknown']} unbekannt")
     check(all(per_relay.get(rb[p]["label"], 0) == dist[p] + pre[p] for p in PORTS), f"stats relays: {per_relay}")
+    api("POST", "/api/networkbox-domains", {"add": ["empfaenger-test.example"]})
+    n = api("GET", "/api/stats?range=24h")
+    check(all(x["name"] != "empfaenger-test.example" for x in n["recipients"]) and n["totals"] == s["totals"]
+          and n["networkbox"]["recipients"] == {"domains": 1, "total": 42}, f"NetworkBox Domains ausgeblendet: {n['networkbox']}")
+    api("POST", "/api/networkbox-domains", {"remove": ["empfaenger-test.example"]})
     check(s["totals"]["sent"] == 42, f"stats totals: {s['totals']}")
     clients = {(x["name"], x["sasl_user"]): x["sent"] for x in s["clients"]}
     check(clients.get(("127.0.0.1", "")) == 42, f"stats clients: {clients}")

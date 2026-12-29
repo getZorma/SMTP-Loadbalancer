@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, auth, dnsbl, dovecot, notify, settings
-from .logparse import CLIENT_BUCKETS, REASONS, SERVICES
+from .logparse import CLIENT_BUCKETS, DOMAIN_RE, REASONS, SERVICES
 from .config import parse_ip, valid_host
 from .core import label
 from .postfix import TLS_LEVELS, size_limit
@@ -36,6 +36,7 @@ INT_SETTINGS = {
 }
 CHOICE_SETTINGS = {"relay_tls": tuple(TLS_LEVELS)}
 MAX_BODY = 64 * 1024
+NETWORKBOX_MAX = 2000        # Domains in der Liste „NetworkBox Domains“
 
 
 class BodyLimit:
@@ -89,6 +90,20 @@ class BodyLimit:
 
 class _TooLarge(Exception):
     pass
+
+
+def parse_domains(value) -> list[str]:
+    """Domains einer Anfrage, so geschrieben wie in der Statistik (logparse.domain_of)."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError("Domains: Liste von Texten erwartet")
+    out = [v.strip().lower().removeprefix("@").strip(".") for v in value]
+    bad = [v for v, d in zip(value, out) if not DOMAIN_RE.fullmatch(d)]
+    if bad:
+        raise ValueError("Ungültige Domain: " + ", ".join(b[:80] for b in bad[:5])
+                         + (f" und {len(bad) - 5} weitere" if len(bad) > 5 else ""))
+    return list(dict.fromkeys(out))
 
 
 def versioned_index() -> str:
@@ -426,6 +441,16 @@ def create_app(cfg, db, core) -> FastAPI:
             if i >= 0 and row["status"] in per_bucket[starts[i]]:
                 per_bucket[starts[i]][row["status"]] += row["c"]
 
+        networkbox = json.dumps(db.get("networkbox_domains").split())
+
+        def domains(col):
+            """Rangliste ohne NetworkBox Domains (vor dem LIMIT, damit andere nachrücken)"""
+            return top(col, w=f"{where} AND {col} NOT IN (SELECT value FROM json_each(?))", a=[*args, networkbox])
+
+        def hidden(col):
+            return dict(db.one(f"SELECT COUNT(DISTINCT {col}) domains, COALESCE(SUM(count),0) total FROM agg_hour "
+                               f"WHERE {where} AND {col} IN (SELECT value FROM json_each(?))", [*args, networkbox]))
+
         def top(col, table="agg_hour", w=where, a=args, extra=""):
             return [dict(r) for r in db.q(
                 f"SELECT {col} AS name{extra}, "
@@ -448,7 +473,10 @@ def create_app(cfg, db, core) -> FastAPI:
         return {
             "range": range, "bucket": "day" if daily else "hour", "since": since, "until": end,
             "timeline": [per_bucket[s] for s in starts], "totals": totals,
-            "senders": top("sender_domain"), "recipients": top("rcpt_domain"),
+            "senders": domains("sender_domain"), "recipients": domains("rcpt_domain"),
+            # ausgeblendet, in timeline und totals aber mitgezählt
+            "networkbox": {"listed": len(json.loads(networkbox)),
+                           "senders": hidden("sender_domain"), "recipients": hidden("rcpt_domain")},
             "clients": top("client", "agg_client", "hour>=?", [since], ", sasl_user")
             if relay is None else [],
             "relays": per_relay,
@@ -628,6 +656,7 @@ def create_app(cfg, db, core) -> FastAPI:
         for k, allowed in CHOICE_SETTINGS.items():
             v = db.get(k)
             out[k] = v if v in allowed else allowed[0]
+        out["networkbox_domains"] = db.get("networkbox_domains").split()
         out["spamhaus_dqs_key_set"] = bool(db.get("spamhaus_dqs_key"))
         # Server-Einstellungen (Datenbank; mynetworks ohne das immer erlaubte Loopback)
         out.update(settings.current(cfg))
@@ -729,6 +758,29 @@ def create_app(cfg, db, core) -> FastAPI:
         core.wake_dnsbl.set()
         warning = next((proxy_warning(request, a, b) for k, a, b in diffs if k == "trusted_proxies"), None)
         return {"ok": True, "warning": warning} if warning else {"ok": True}
+
+    @app.post("/api/networkbox-domains")
+    def networkbox_change(body: dict = Body(...), who: str = Depends(user)):
+        """{"add": [...], "remove": [...]}: nur die Änderung, damit gleichzeitige Änderungen erhalten bleiben."""
+        try:
+            add, remove = parse_domains(body.get("add")), parse_domains(body.get("remove"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        with db.tx():
+            old = set(db.get("networkbox_domains").split())
+            new = (old - set(remove)) | set(add)
+            if len(new) > NETWORKBOX_MAX:
+                raise HTTPException(400, f"Höchstens {NETWORKBOX_MAX} NetworkBox Domains möglich")
+            if new != old:
+                db.set("networkbox_domains", " ".join(sorted(new)))
+
+                def names(what, ds):
+                    ds = sorted(ds)
+                    more = f" und {len(ds) - 10} weitere" if len(ds) > 10 else ""
+                    return [f"{what}: {', '.join(ds[:10])}{more}"] if ds else []
+                db.audit(who, "NetworkBox Domains geändert",
+                         "; ".join(names("hinzugefügt", new - old) + names("entfernt", old - new)))
+        return {"ok": True, "domains": sorted(new)}
 
     @app.post("/api/notify/test")
     def notify_test(who: str = Depends(user)):

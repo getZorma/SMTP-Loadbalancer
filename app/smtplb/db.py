@@ -87,6 +87,7 @@ DEFAULT_SETTINGS = {
     "detail_retention_days": "14",
     "relay_tls": "may",
     "notify_email": "",
+    "networkbox_domains": "",      # in den Domain-Ranglisten der Statistik ausgeblendet
 }
 
 # Spalten, die nach Version 1.0 dazukamen (bestehende Datenbanken werden ergänzt)
