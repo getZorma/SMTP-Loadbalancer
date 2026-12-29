@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-SETUP_VERSION="1.1.0"
+SETUP_VERSION="1.2.0"
 
 GITHUB_REPO="getZorma/SMTP-Loadbalancer"
 DEFAULT_IMAGE="ghcr.io/getzorma/smtp-loadbalancer:latest"
@@ -107,6 +107,8 @@ Befehle:
   logs [-f]              Container-Logs (-f: fortlaufend)
   start | stop           Container starten / anhalten
   restart                Container neu erstellen (übernimmt Änderungen an .env)
+  reconfigure            Einstellungen der Installation erneut abfragen (vorbelegt mit den
+                         aktuellen Werten), .env anpassen und Container neu starten
   passwd                 neues Admin-Passwort für das Dashboard setzen
   backup                 Sicherung nach backups/ (Datenbank, TLS, .env; ohne Warteschlange; die neuesten ${BACKUP_KEEP} bleiben)
   uninstall [--purge]    Container und Image entfernen (--purge: auch alle Daten)
@@ -1090,6 +1092,124 @@ cmd_stop() {
   ok "Container angehalten (Daten und Warteschlange bleiben in data/)."
 }
 
+# Setzt KEY=VALUE in .env: vorhandene Zeilen werden ersetzt, sonst wird angehängt.
+# Kommentare und alle anderen Zeilen bleiben unverändert.
+set_env_key() {
+  local key=$1 val=$2 tmp line found=0
+  local re="^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*="
+  tmp=$(mktemp "$DIR/.env.XXXXXX")
+  CLEANUP+=("$tmp")
+  chmod 600 "$tmp"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ $line =~ $re ]]; then
+      (( found )) || printf '%s=%s\n' "$key" "$val"
+      found=1
+    else
+      printf '%s\n' "$line"
+    fi
+  done <"$DIR/.env" >"$tmp"
+  (( found )) || printf '%s=%s\n' "$key" "$val" >>"$tmp"
+  mv -f "$tmp" "$DIR/.env"
+}
+
+# Fragt einen Wert neu ab, vorbelegt mit dem aktuellen Wert aus .env (im Terminal editierbar).
+# Eine gleichnamige Umgebungsvariable gewinnt; ohne Terminal bleibt der Wert unverändert.
+v_any() { # Prüfung passend zum Schlüssel
+  case $1 in
+    MAIL_HOSTNAME) v_hostname "$2" ;;
+    MYNETWORKS) v_networks "$2" ;;
+    *) v_key "$1" "$2" ;;
+  esac
+}
+
+reask() { # reask <KEY> <Frage> <leer erlaubt 0|1>
+  local var=$1 question=$2 allow_empty=$3 cur val
+  cur=$(cfg "$var" "$(env_default "$var")")
+  if [[ -n ${!var+x} ]]; then
+    val=${!var}
+    if [[ -z $val ]]; then
+      [[ $allow_empty == 1 ]] || die "$var darf nicht leer sein."
+      VALUES[$var]=""
+    else
+      v_any "$var" "$val" || die "$var ungültig: $ERRMSG"
+      VALUES[$var]=$NORMALIZED
+    fi
+    info "$var=${VALUES[$var]} (aus Umgebung)"
+    return 0
+  fi
+  if ! is_tty; then VALUES[$var]=$cur; return 0; fi
+  while true; do
+    read -r -e -i "$cur" -p "$question: " val || die "Eingabe abgebrochen."
+    val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
+    if [[ -z $val ]]; then
+      if [[ $allow_empty == 1 ]]; then VALUES[$var]=""; return 0; fi
+      echo "  Bitte einen Wert eingeben."
+      continue
+    fi
+    if v_any "$var" "$val"; then VALUES[$var]=$NORMALIZED; return 0; fi
+    echo "  Ungültig: $ERRMSG"
+  done
+}
+
+cmd_reconfigure() {
+  local k changed=() want_pw=0
+  local -a keys=(MAIL_HOSTNAME MYNETWORKS HTTP_BIND TRUSTED_PROXIES)
+  take_password_env
+  require_installed
+  require_writable
+  check_docker
+  load_env
+  [[ -w "$DIR/.env" ]] || die "Keine Schreibrechte für .env – bitte mit sudo ausführen."
+  head1 "Konfiguration von smtp-relay in $DIR ändern"
+  if is_tty; then
+    info "Die aktuellen Werte sind vorbelegt: Enter übernimmt, sonst die Zeile ändern."
+  fi
+  reask MAIL_HOSTNAME "Hostname (FQDN) dieses Loadbalancers" 0
+  info "Relays werden im Dashboard unter Einstellungen verwaltet (RELAYS in .env wirkt nur beim ersten Start)."
+  is_tty && info "Netze, die über Port $(cfg SMTP_PORT 25) ohne Anmeldung senden dürfen (CIDR, kommagetrennt; leer = nur mit Anmeldung)"
+  reask MYNETWORKS "Erlaubte Netze" 1
+  is_tty && info "Dashboard-Adresse: 0.0.0.0 = von außen erreichbar, 127.0.0.1 = nur lokal"
+  reask HTTP_BIND "Dashboard hört auf" 0
+  is_tty && info "Reverse-Proxys, deren X-Forwarded-For vertraut wird (IPs/Netze, kommagetrennt)"
+  reask TRUSTED_PROXIES "Vertraute Proxys" 1
+  if [[ -n $PW_ENV ]]; then
+    want_pw=1
+  elif is_tty && confirm "Admin-Passwort für das Dashboard neu setzen?"; then
+    want_pw=1
+  fi
+
+  for k in "${keys[@]}"; do
+    [[ ${VALUES[$k]} == "$(cfg "$k" "$(env_default "$k")")" ]] || changed+=("$k")
+  done
+  if (( ${#changed[@]} == 0 && want_pw == 0 )); then
+    ok "Keine Änderungen."
+    return 0
+  fi
+  if (( ${#changed[@]} )); then
+    head1 "Änderungen:"
+    for k in "${changed[@]}"; do
+      info "  $k: '$(cfg "$k" "$(env_default "$k")")' -> '${VALUES[$k]}'"
+    done
+    if is_tty; then
+      confirm "Übernehmen und Container neu starten?" || die "Abgebrochen – nichts geändert."
+    fi
+    cp -p "$DIR/.env" "$DIR/.env.bak"
+    for k in "${changed[@]}"; do set_env_key "$k" "${VALUES[$k]}"; done
+    ok ".env aktualisiert (vorherige Fassung: .env.bak)."
+    load_env
+    check_env
+    write_compose
+    check_container_conflict
+    compose_up --force-recreate
+  fi
+  if (( want_pw )); then
+    require_running
+    read_password
+    set_admin_password
+  fi
+}
+
 cmd_restart() {
   require_installed
   require_writable
@@ -1223,7 +1343,7 @@ cmd_uninstall() {
     [[ "$(repo_of "$IMAGE"):$a" == "$IMAGE" ]] || docker image rm "$(repo_of "$IMAGE"):$a" >/dev/null 2>&1 || true
   done
   if (( purge )); then
-    rm -rf "$DIR/backups" "$DIR/.env" "$DIR/docker-compose.yml" "$DIR/.setup.sh.bak"
+    rm -rf "$DIR/backups" "$DIR/.env" "$DIR/.env.bak" "$DIR/docker-compose.yml" "$DIR/.setup.sh.bak"
     [[ ! -e "$DIR/data" ]] || warn "data/ konnte nicht vollständig gelöscht werden: sudo rm -rf '$DIR/data'"
     ok "smtp-relay vollständig entfernt (setup.sh bleibt für eine Neuinstallation)."
   else
@@ -1267,6 +1387,7 @@ main() {
     start) cmd_start ;;
     stop) cmd_stop ;;
     restart) cmd_restart ;;
+    reconfigure | reconfig) cmd_reconfigure ;;
     backup) cmd_backup ;;
     uninstall) cmd_uninstall "$@" ;;
     version | --version | -V) cmd_version ;;

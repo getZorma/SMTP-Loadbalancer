@@ -6,3 +6,4 @@ __pycache__/
 .env
 docker-compose.yml
 .setup.sh.bak
+.env.bak
