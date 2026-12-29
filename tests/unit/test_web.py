@@ -17,7 +17,8 @@ from smtplb.web import INT_SETTINGS, create_app
 
 PASSWORD = "correct-horse-battery"
 HDR = {"X-Requested-With": "smtplb"}
-PUBLIC = {"/api/health", "/api/me", "/api/login", "/api/logout"}
+# die beiden /api/agent/-Pfade prüfen Code bzw. Schlüssel des Agenten selbst (test_agents.py)
+PUBLIC = {"/api/health", "/api/me", "/api/login", "/api/logout", "/api/agent/pair", "/api/agent/report"}
 HOSTILE_HOSTS = ["a b", "a{b}", "a,b", "a\nb", "a$b", "a;b", "", " ", "-a", "a/b", "a:b", "ä.de", "a" * 300,
                  "a..b\n.", "a'b", "a\"b"]
 

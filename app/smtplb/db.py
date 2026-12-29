@@ -38,6 +38,32 @@ CREATE TABLE IF NOT EXISTS relay_history (
   detail TEXT NOT NULL DEFAULT '', start INTEGER NOT NULL, end INTEGER);
 CREATE INDEX IF NOT EXISTS relay_history_relay ON relay_history(relay_id, start);
 CREATE INDEX IF NOT EXISTS relay_history_open ON relay_history(relay_id) WHERE end IS NULL;
+-- Agenten auf den Relays (agents.py)
+CREATE TABLE IF NOT EXISTS agents (
+  relay_id INTEGER PRIMARY KEY, token TEXT NOT NULL DEFAULT '', code TEXT NOT NULL DEFAULT '',
+  code_until INTEGER NOT NULL DEFAULT 0, seen INTEGER, version TEXT NOT NULL DEFAULT '',
+  batch INTEGER NOT NULL DEFAULT 0, queue TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS relay_qid (
+  relay_id INTEGER NOT NULL, rqid TEXT NOT NULL, ts INTEGER NOT NULL, qid TEXT NOT NULL,
+  sender_domain TEXT NOT NULL, sender TEXT NOT NULL, client TEXT NOT NULL, sasl_user TEXT NOT NULL,
+  PRIMARY KEY (relay_id, rqid)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS relay_qid_ts ON relay_qid(ts);
+CREATE TABLE IF NOT EXISTS relay_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, relay_id INTEGER NOT NULL, rqid TEXT NOT NULL,
+  rcpt_domain TEXT NOT NULL, provider TEXT NOT NULL, mx TEXT NOT NULL, status TEXT NOT NULL, dsn TEXT NOT NULL,
+  category TEXT NOT NULL, detail TEXT NOT NULL, sender_domain TEXT NOT NULL, sender TEXT NOT NULL,
+  client TEXT NOT NULL, sasl_user TEXT NOT NULL, known INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS relay_results_ts ON relay_results(ts, relay_id, provider, status, category);
+CREATE INDEX IF NOT EXISTS relay_results_qid ON relay_results(relay_id, rqid);
+CREATE INDEX IF NOT EXISTS relay_results_bad ON relay_results(ts) WHERE status!='sent';
+CREATE TABLE IF NOT EXISTS agg_final (
+  hour INTEGER NOT NULL, relay_id INTEGER NOT NULL, provider TEXT NOT NULL, status TEXT NOT NULL,
+  category TEXT NOT NULL, count INTEGER NOT NULL,
+  PRIMARY KEY (hour, relay_id, provider, status, category)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS provider_domains (domain TEXT PRIMARY KEY, provider TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_avoid (
+  relay_id INTEGER NOT NULL, provider TEXT NOT NULL, since INTEGER NOT NULL, until INTEGER NOT NULL,
+  detail TEXT NOT NULL, PRIMARY KEY (relay_id, provider));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, expires INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT 0);
@@ -94,6 +120,7 @@ DEFAULT_SETTINGS = {
     "relay_tls": "may",
     "notify_email": "",
     "warmup_days": "3",           # so lange fährt ein freigegebenes Relay hoch (0 = sofort volle Last)
+    "provider_avoid": "1",        # lehnt ein Anbieter ein Relay ab, dorthin andere Relays benutzen
     "networkbox_domains": "",      # in den Domain-Ranglisten der Statistik ausgeblendet
 }
 

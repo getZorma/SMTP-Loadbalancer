@@ -63,7 +63,7 @@ class SMTPHandler(socketserver.StreamRequestHandler):
                     STATE[port]["count"] += 1
                     STATE[port]["rcpts"] += rcpts
                     STATE[port]["mails"].append([mail_from, *rcpts])
-                self.send("250 ok queued")
+                self.send(f"250 2.0.0 Ok: queued as F{port}{STATE[port]['count']:06}")
             elif verb == "RSET":
                 rcpts = []
                 self.send("250 ok")

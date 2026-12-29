@@ -297,6 +297,35 @@ def main():
     dl = api("GET", "/api/deliveries?limit=5")["items"]
     check(dl and dl[0]["relay"] and dl[0]["status"] == "sent", "deliveries enthält Relay-Namen")
 
+    # 3a) Agent: Ergebnis vom Relay wird über dessen Queue-ID der Mail zugeordnet; meidet ein Anbieter das
+    # Relay, geht dessen Post über ein anderes
+    def agent(path, body, token=None):
+        rq = urllib.request.Request(f"http://127.0.0.1:{os.environ['HTTP_PORT']}/api/agent/{path}", json.dumps(body).encode(),
+                                    {"Content-Type": "application/json", **({"Authorization": "Bearer " + token} if token else {})})
+        return json.load(urllib.request.urlopen(rq, timeout=10))
+    bad, good = PORTS[0], PORTS[1]
+    code = api("POST", f"/api/relays/{rb[bad]['id']}/agent")["code"]
+    token = agent("pair", {"code": code})["token"]
+    agent("report", {"batch": 1, "version": "1", "queue": {"count": 0, "queues": {}}, "events": [
+        {"t": int(time.time()), "q": f"F{bad}{i:06}", "s": "bounced", "d": "empfaenger-test.example", "m": "mx.google.com",
+         "c": "5.7.1", "r": "550 5.7.1 blocked using Spamhaus", "y": 1} for i in range(1, 13)]}, token)
+    f = api("GET", "/api/final")
+    check(len(f["items"]) == 12 and sum(i["known"] for i in f["items"]) >= 10
+          and any(i["sender"].endswith("@absender-test.example") for i in f["items"]), "Agent-Meldung der Mail zugeordnet")
+    wait_for(lambda: api("GET", "/api/final")["avoid"], 45, "Anbieter wird gemieden")
+    time.sleep(3)
+    before = counts()
+    send(12, "avoid")
+    after = wait_delivered(before, 12)
+    check(after[bad] == 0 and after[good] == 12, f"gemiedenes Relay bekommt nichts für diesen Anbieter: {after}")
+    before = counts()
+    send(16, "other", rcpt_domain="anderswo.example")
+    after = wait_delivered(before, 16)
+    check(after[bad] > 0 and after[good] > 0, f"andere Domains weiter zufällig verteilt: {after}")
+    api("PUT", "/api/settings", {"provider_avoid": 0})
+    wait_for(lambda: not api("GET", "/api/final")["avoid"], 45, "Ausweichen ausgeschaltet")
+    time.sleep(3)
+
     # 3b) relay_tls: Fake-Relays können kein STARTTLS -> "encrypt" stellt zurück (kein Bounce)
     api("PUT", "/api/settings", {"relay_tls": "encrypt"})
     pc = docker("exec", C, "postconf", "-h", "smtp_tls_security_level").stdout.strip()

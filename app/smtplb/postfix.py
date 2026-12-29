@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -119,18 +120,29 @@ def size_limit(cfg, relays: list[dict]) -> int:
     return min(limits) if limits else 0
 
 
-def render_main_cf(cfg, relays: list[dict], relay_tls: str = "may") -> str:
+def _randmap(relays) -> str:
+    """randmap wählt jeden Eintrag gleich oft: Gewichte (Hochfahren) durch mehrfache Einträge"""
+    w = [r.get("weight", 100) for r in relays]
+    g = math.gcd(*w)
+    return "randmap:{" + ", ".join("smtp:" + nexthop(r) for r, x in zip(relays, w) for _ in range(x // g)) + "}"
+
+
+def route_file(cfg, i: int) -> str:
+    return os.path.join(cfg.postfix_dir, f"route_{i}")
+
+
+def render_main_cf(cfg, relays: list[dict], relay_tls: str = "may", routes: dict | None = None) -> str:
     """relays: Zeilen aus der DB (mit active/blocked/healthy). Welche Relays aktiv sind,
     entscheidet selector.plan – auch ein gesperrtes, wenn sonst keines erreichbar ist."""
     active = [r for r in relays if r["active"]]
     standby = [r for r in relays if not r["active"] and not r["blocked"] and r["healthy"]]
     standby.sort(key=lambda r: bool(r.get("warm")))     # geschonte Relays zuletzt
     if active:
-        # randmap wählt jeden Eintrag gleich oft: Gewichte (Hochfahren) durch mehrfache Einträge
-        w = [r.get("weight", 100) for r in active]
-        g = math.gcd(*w)
-        transport = "randmap:{" + ", ".join("smtp:" + nexthop(r) for r, x in zip(active, w)
-                                            for _ in range(x // g)) + "}"
+        # Anbieter mit eigenen Relays (agents.routes), davor geprüft: Muster je Domain -> Zufallswahl.
+        # Muster statt texthash: randmap antwortet schon auf die ganze Adresse, Postfix fragt mit der
+        # Domain allein also nie. Ersetzungen ($1) erlaubt trivial-rewrite nicht.
+        transport = ", ".join(["pipemap:{regexp:" + route_file(cfg, i) + ", " + _randmap(rs) + "}"
+                               for i, (_, rs) in enumerate((routes or {}).values())] + [_randmap(active)])
     else:
         transport = "static:{retry:4.3.0 Kein Relay verfuegbar}"
     fallback = ", ".join(nexthop(r) for r in standby + active) if active else ""
@@ -153,6 +165,7 @@ class Postfix:
         self.cfg = cfg
         self.started = False
         self.applied = None             # zuletzt erfolgreich übernommene main.cf
+        self.applied_tables = []        # deren Tabellen für einzelne Anbieter
         self.applied_active = set()     # deren aktive Relays (Nexthops)
         self.applied_protocols = None   # deren inet_protocols (Änderung braucht stop + start)
         self.start_failed = False       # letztes stop + start gescheitert: Postfix läuft nicht
@@ -180,15 +193,22 @@ class Postfix:
             f.write(MASTER_CF.format(smtp_port=self.cfg.smtp_port,
                                      submission_port=self.cfg.submission_port))
 
-    def apply(self, relays: list[dict], relay_tls: str = "may") -> bool:
+    def apply(self, relays: list[dict], relay_tls: str = "may", routes: dict | None = None) -> bool:
         """Schreibt main.cf und lädt Postfix neu, wenn sie sich gegenüber dem zuletzt
         erfolgreich übernommenen Stand geändert hat (ein fehlgeschlagenes reload wird
         beim nächsten Aufruf wiederholt)."""
         path = os.path.join(self.cfg.postfix_dir, "main.cf")
-        new = render_main_cf(self.cfg, relays, relay_tls)
+        new = render_main_cf(self.cfg, relays, relay_tls, routes)
+        tables = ["".join(f"/@{re.escape(d)}$/ x\n" for d in doms) for doms, _ in (routes or {}).values()]
         active = {nexthop(r) for r in relays if r["active"]}
-        if new == self.applied and not self.start_failed:
+        if (new, tables) == (self.applied, self.applied_tables) and not self.start_failed:
             return False
+        for i, text in enumerate(tables):       # vor main.cf, die darauf verweist
+            tmp = route_file(self.cfg, i) + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(text)
+            os.replace(tmp, route_file(self.cfg, i))
+        self.applied_tables = tables
         try:
             with open(path) as f:
                 old = f.read()
@@ -212,6 +232,7 @@ class Postfix:
             r = self._run("postfix", "reload", check=False)
             if r.returncode != 0:
                 log.error("postfix reload fehlgeschlagen (wird wiederholt): %s", r.stderr.strip())
+                self.applied_tables = None
                 return True
             log.info("Postfix neu geladen")
         added = active - self.applied_active

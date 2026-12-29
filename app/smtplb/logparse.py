@@ -309,6 +309,9 @@ class Ingest:
         self._count(ts, rid, sender, rcpt, status, counted, client, sasl)
         self._count_addr(ts, "sender", sender, sender_addr or (meta["sender"] if meta else ""), rid, status)
         self._count_addr(ts, "rcpt", rcpt, rcpt_addr, rid, status)
+        if status == "sent":
+            from .agents import remember
+            remember(self.db, rid, detail, ts, qid, sender, sender_addr or (meta["sender"] if meta else ""), client, sasl)
 
     def _tried_login(self, name) -> str:
         """Versuchter Login: angelegte SMTP-Benutzer im Klartext. Ein unbekannter Name in Form einer

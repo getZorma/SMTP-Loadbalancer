@@ -76,6 +76,7 @@
     key: ["c:8,15,4", "m11 12 9-9", "m16.5 6.5 2.5 2.5"],
     info: ["c:12,12,9", "M12 11v5.5", "M12 7.8v.1"],
     history: ["M4 12a8 8 0 1 0 2.4-5.7", "M4 4.5v5h5", "M12 8v4.2l2.8 1.8"],
+    globe: ["c:12,12,9", "M3 12h18", "M12 3c2.6 2.5 4 5.6 4 9s-1.4 6.5-4 9c-2.6-2.5-4-5.6-4-9s1.4-6.5 4-9z"],
     copy: ["r:9,9,11,11,2", "M5 15V6a2 2 0 0 1 2-2h8"],
     wand: ["M4 20 14 10", "M16 3v3M16 12v3M11.5 7.5h-3M23.5 7.5h-3M19.2 4.3l-1.5 1.5M19.2 10.7l-1.5-1.5"],
     table: ["r:3,4,18,16,2", "M3 10h18M3 15h18M9 10v10"],
@@ -472,7 +473,7 @@
 
   const VIEWS = {};
   const VIEW_TITLES = {
-    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", abgelehnt: "Abgelehnt",
+    uebersicht: "Übersicht", statistik: "Statistik", historie: "Relay-Historie", zustellungen: "Zustellungen", endzustellung: "Endzustellung", abgelehnt: "Abgelehnt",
     warteschlange: "Warteschlange", einstellungen: "Einstellungen", protokoll: "Protokoll",
   };
 
@@ -897,6 +898,11 @@
       if (r.dnsbl_ts) notes.push(`geprüft ${rel(r.dnsbl_ts)}`);
       if (notes.length) bl.push(h("p", { class: "note", title: r.dnsbl_ts ? fmtFull(r.dnsbl_ts) : null, text: notes.join(" · ") }));
 
+      if ((r.avoid || []).length) {
+        parts.push(h("div", { class: "block-info inuse-info" }, h("div", { class: "reason" }, icon("warn"), " ",
+          `Wird gemieden für ${r.avoid.map((a) => a.provider).join(", ")}`),
+        h("div", { class: "meta" }, "Der Anbieter lehnt Mails dieses Relays ab, andere Relays übernehmen. ", goLink(`#/endzustellung?relay=${r.id}`, "Details"))));
+      }
       const h1 = r.h1 || {}, h24 = r.h24 || {};
       parts.push(h("div", { class: "relay-grid" },
         h("div", { class: "relay-cell" }, h("h4", { text: "Lastanteil" }),
@@ -912,6 +918,7 @@
         foot.push(h("span", { title: r.health_ts ? fmtFull(r.health_ts) : null },
           "SMTP-Prüfung: ", r.healthy ? "ok" : (r.health_msg || "fehlgeschlagen"), r.health_ts ? ` · ${rel(r.health_ts)}` : ""));
       }
+      if (r.agent) foot.push(h("span", null, agentQueue(r.agent)));
       if (r.last_error) {
         const ex = expandable(r.last_error.detail || "(kein Text)", "err-text");
         if (expanded.has(r.id)) { ex.classList.add("open"); ex.setAttribute("aria-expanded", "true"); }
@@ -932,6 +939,15 @@
     document.addEventListener("visibilitychange", onVis);
     ctx.onCleanup(() => document.removeEventListener("visibilitychange", onVis));
   };
+
+  /** Warteschlange auf dem Relay laut Agent, als Knoten */
+  function agentQueue(a) {
+    const q = a.queue || {};
+    if (!a.seen) return "Agent: noch keine Meldung";
+    if (!a.online) return h("span", { class: "warn-text" }, `Agent meldet sich nicht mehr (zuletzt ${rel(a.seen)})`);
+    if (q.error) return h("span", { class: "warn-text" }, `Warteschlange auf dem Relay nicht lesbar: ${q.error}`);
+    return `Warteschlange auf dem Relay: ${num(q.count)}${q.count && q.oldest ? `, älteste Mail ${rel(q.oldest)}` : ""}`;
+  }
 
   /** Würde die automatische Sperre dieses gelistete Relay beim nächsten Blacklist-Lauf (wieder) sperren?
    *  Spiegelt Core.check_dnsbl: Prüfung an, Auto-Sperre an, Anzahl Listen >= Schwelle, und es gibt noch ein
@@ -2217,6 +2233,40 @@
       } catch (e) { toastErr("Löschen fehlgeschlagen", e); }
     }
 
+    /** Installationsbefehl für den Agenten auf dem Relay (Einrichtungscode gilt einmal, eine Stunde) */
+    function agentDialog(r) {
+      const url = h("input", { value: location.origin, spellcheck: "false", autocapitalize: "off", autocomplete: "off" });
+      const cmd = h("code", { class: "cmd" });
+      const warn = h("p", { class: "hint warn-text", hidden: true, text: "Ohne HTTPS gehen Schlüssel und Meldungen unverschlüsselt durchs Netz." });
+      const out = h("div", { class: "agent-cmd", hidden: true }, h("span", { class: "hint", text: "Auf dem Relay ausführen (gilt einmal, eine Stunde lang):" }),
+        h("div", { class: "secret-box" }, cmd, h("button", { type: "button", class: "btn btn-sm", onclick: () => copyText(cmd.textContent) }, icon("copy"), "Kopieren")));
+      let code = null;
+      const base = () => url.value.trim().replace(/\/+$/, "");
+      const show = () => {
+        warn.hidden = !/^http:/i.test(base());
+        if (code) cmd.textContent = `curl -fsSL ${base()}/agent/install.sh | sudo bash -s -- ${base()} ${code}`;
+      };
+      url.addEventListener("input", show);
+      show();
+      const make = h("button", { type: "button", class: "btn btn-primary" }, r.agent ? "Neu einrichten" : "Befehl erzeugen");
+      make.addEventListener("click", busyButton(make, async () => {
+        if (!/^https?:\/\/[a-z0-9.:[\]-]+(\/[\w./-]*)?$/i.test(base())) { toast("err", "Adresse ungültig", "Bitte die Adresse des Dashboards angeben, wie sie das Relay erreicht."); return; }
+        try { code = (await api("POST", `/api/relays/${r.id}/agent`)).code; show(); out.hidden = false; } catch (e) { toastErr("Einrichtung fehlgeschlagen", e); }
+      }));
+      const remove = r.agent ? h("button", { type: "button", class: "btn btn-danger", onclick: async () => {
+        try { await api("DELETE", `/api/relays/${r.id}/agent`); toast("ok", "Agent getrennt", "Auf dem Relay läuft er weiter, bis er dort entfernt wird."); dlg.close(); loadRelays(); }
+        catch (e) { toastErr("Trennen fehlgeschlagen", e); }
+      } }, "Trennen") : null;
+      const dlg = openInfo({ title: `Agent: ${r.label}`, sub: "Meldet die Warteschlange des Relays und ob Gmail, Microsoft & Co. die Mails wirklich annehmen.",
+        action: [remove, make],
+        body: h("div", { class: "agent-body" },
+          r.agent ? h("p", null, r.agent.seen ? `Version ${r.agent.version}, letzte Meldung ${rel(r.agent.seen)}. ` : null, agentQueue(r.agent)) : null,
+          h("label", { class: "field" }, h("span", { text: "Adresse des Dashboards, vom Relay aus gesehen" }), url), warn, out,
+          h("p", { class: "hint", text: "Voraussetzungen auf dem Relay: Postfix, systemd, Python 3 und Zugriff per HTTPS auf das Dashboard. Der Agent öffnet keinen Port, nimmt keine Befehle entgegen und ändert nichts an Postfix. Übertragen werden Empfängerdomains und Antworten der Empfängerserver, keine vollständigen Empfängeradressen und keine Inhalte." })) });
+      ctx.onCleanup(() => dlg.close());
+      dlg.addEventListener("close", () => { if (code) loadRelays(); });
+    }
+
     function renderRelays() {
       const add = h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: () => relayDialog(null) }, icon("plus"), "Relay hinzufügen");
       const head = h("div", { class: "card-head" },
@@ -2233,6 +2283,8 @@
           r.size_limit ? fmtBytes(r.size_limit) : h("span", { class: "faint", text: "–" })),
         h("td", null, badge(STATE, r.state, true)),
         h("td", { class: "r nowrap" },
+          h("button", { type: "button", class: "btn btn-sm btn-ghost", "aria-label": `Agent für ${r.label}`, onclick: () => agentDialog(r) }, icon("send"),
+            r.agent ? "Agent" : "Agent einrichten"),
           h("button", { type: "button", class: "btn btn-sm btn-ghost", "aria-label": `${r.label} bearbeiten`, onclick: () => relayDialog(r) }, icon("edit"), "Bearbeiten"),
           h("button", { type: "button", class: "btn btn-sm btn-ghost", "aria-label": `${r.label} löschen`, onclick: () => deleteRelay(r) }, icon("trash"), "Löschen"))));
       setKids(secRelays, head, tableEl(["Hostname", { t: "Port", cls: "r" }, "Versand-IP", { t: "Max. Größe", cls: "r" }, "Zustand", { t: "", cls: "r" }], rows));
@@ -2401,6 +2453,8 @@
       ap.inp.addEventListener("input", updCalc);
       updCalc();
       refreshCalc = updCalc;
+      const pa = checkField("provider_avoid", "Anbieter-Ausweichen",
+        "Lehnt z. B. Gmail die Mails eines Relays wegen dessen Ruf oder der Menge ab, stellt für 6 Stunden ein anderes Relay dorthin zu. Braucht den Agenten auf dem Relay.");
       const wu = numField("warmup_days", "Schonend hochfahren", "Tage", 0, 30,
         "Ein wieder freigegebenes Relay bekommt erst 10 %, dann 25, 50 und 75 % der normalen Last, bis es nach dieser Zeit voll mitläuft. 0 = sofort volle Last.");
       const hi = numField("health_interval", "Erreichbarkeit prüfen alle", "Sekunden", 10, 3600,
@@ -2452,7 +2506,7 @@
 
       const form = h("form", { class: "card-body", novalidate: true },
         h("div", { class: "fieldset", role: "group", "aria-label": "Verteilung" }, h("h2", { class: "legend-title", text: "Verteilung" }),
-          h("div", { class: "form-grid" }, ap.el, wu.el, hi.el)),
+          h("div", { class: "form-grid" }, ap.el, wu.el, hi.el, h("div", { class: "span-all" }, pa.el))),
         h("div", { class: "fieldset", role: "group", "aria-label": "Blacklist-Prüfung (DNSBL)" }, h("h2", { class: "legend-title", text: "Blacklist-Prüfung (DNSBL)" }),
           h("div", { class: "form-grid" },
             h("div", { class: "span-all" }, en.el), h("div", { class: "span-all" }, ab.el), th.el, iv.el,
@@ -2492,7 +2546,7 @@
         for (const f of [ap, wu, hi, th, iv, rd, dd]) {
           if (f.inp.value !== String(st[f.inp.name] ?? "") && !(f.inp.disabled && badNum(f))) body[f.inp.name] = Number(f.inp.value);
         }
-        for (const f of [en, ab]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
+        for (const f of [en, ab, pa]) { const v = f.inp.checked ? 1 : 0; if (v !== st[f.inp.name]) body[f.inp.name] = v; }
         if (tlsValue() !== tlsNow) body.relay_tls = tlsValue();
         if (mailTo.value.trim() !== (st.notify_email || "")) body.notify_email = mailTo.value.trim();
         const z = splitList(zones.value).join(" ").toLowerCase();
@@ -2854,6 +2908,127 @@
   }
 
   // ====================================================================================
+  // Ansicht: Endzustellung (Meldungen der Agenten auf den Relays)
+  // ====================================================================================
+  const CATS = {
+    reputation: "Ruf der IP, Blacklist", rate: "zu viele Mails", auth: "SPF, DKIM oder DMARC", spam: "als Spam eingestuft",
+    unknown_user: "Empfänger unbekannt", mailbox_full: "Postfach voll", connect: "Server nicht erreichbar", other: "Sonstiges",
+  };
+  VIEWS.endzustellung = (main, params, ctx) => {
+    const state = { range: RANGES.some((r) => r[0] === params.get("range")) ? params.get("range") : "24h",
+      relay: isId(params.get("relay")) ? params.get("relay") : "", provider: params.get("provider") || "",
+      category: CATS[params.get("category")] ? params.get("category") : "", q: params.get("q") || "" };
+    const content = h("div", null, loading());
+    const search = h("input", { type: "search", value: state.q, placeholder: "Absender, Domain, Client, Antworttext", "aria-label": "Suche", autocomplete: "off", maxlength: "200" });
+    const refreshBtn = h("button", { type: "button", class: "btn" }, icon("refresh"), "Aktualisieren");
+    refreshBtn.addEventListener("click", busyButton(refreshBtn, () => load()));
+    main.append(pageHead("Endzustellung", "Was die Empfängerserver zu den Mails sagen, gemeldet von den Agenten auf den Relays", [refreshBtn]),
+      h("div", { class: "toolbar" }, segmented(RANGES, state.range, (v) => { state.range = v; load(); }, "Zeitraum")), content);
+    let timer = null, seq = 0, data = null;
+    search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { state.q = search.value.trim(); load(); }, 350); });
+    ctx.onCleanup(() => clearTimeout(timer));
+
+    async function load() {
+      const my = ++seq;
+      const q = new URLSearchParams(Object.entries(state).filter(([k, v]) => v && !(k === "range" && v === "24h")));
+      setParams(q);
+      const aq = new URLSearchParams(q);
+      aq.set("range", state.range);
+      try {
+        const d = await api("GET", `/api/final?${aq}`);
+        if (!ctx.alive || my !== seq) return;
+        data = d;
+        render();
+      } catch (e) { if (ctx.alive && my === seq && e.status !== 401) setKids(content, errorBox(e, load)); }
+    }
+    const setFilter = (o) => { Object.assign(state, o); load(); };
+
+    function render() {
+      const focus = document.activeElement === search;
+      const withAgent = data.relays.filter((r) => data.agents[r.id]);
+      if (!withAgent.length && !data.cells.length) {
+        setKids(content, h("div", { class: "card" }, empty("globe", "Noch kein Agent eingerichtet",
+          "Ein kleiner Dienst auf jedem Relay meldet, ob die Empfängerserver die Mails wirklich annehmen, und wie voll die Warteschlange dort ist.",
+          h("a", { class: "btn btn-primary", href: "#/einstellungen?s=relays", text: "Agent einrichten" }))));
+        return;
+      }
+      const label = (id) => (data.relays.find((r) => r.id === id) || { label: `Relay ${id}` }).label;
+      const relays = data.relays.filter((r) => data.agents[r.id] || data.cells.some((c) => c.relay_id === r.id));
+      const cards = h("div", { class: "tiles final-tiles" }, withAgent.map((r) => {
+        const a = data.agents[r.id], q = a.queue || {};
+        const ok = a.online && !q.error;
+        return h("div", { class: "tile" }, h("div", { class: "tile-label", text: r.label }),
+          h("div", { class: "tile-value" }, ok ? num(q.count) : "?", h("small", { text: " in der Warteschlange" })),
+          h("div", { class: "tile-sub" }, ok ? [q.count && q.oldest ? `älteste Mail ${rel(q.oldest)}` : "leer", q.count && (q.domains || []).length ? `, vor allem ${q.domains[0][0]} (${num(q.domains[0][1])})` : null]
+            : agentQueue(a), a.version && a.version !== data.version ? " · Agent veraltet, Installationsbefehl ohne Code erneut ausführen" : null));
+      }));
+
+      const avoid = data.avoid.map((a) => h("div", { class: "notice notice-warn notice-row avoid-note" }, icon("warn"), h("div", null,
+        h("strong", { text: `${a.provider}: ${label(a.relay_id)} wird gemieden bis ${fmtWhen(a.until)}. ` }), `Letzte Antwort: ${a.detail} `,
+        h("button", { type: "button", class: "link-btn", text: "Jetzt wieder versuchen", onclick: async () => {
+          try { await api("DELETE", `/api/avoid?${new URLSearchParams({ relay: a.relay_id, provider: a.provider })}`); toast("ok", "Wieder freigegeben", `${label(a.relay_id)} für ${a.provider}`); load(); }
+          catch (e) { toastErr("Freigeben fehlgeschlagen", e); }
+        } }))));
+
+      // Anbieter × Relay: angenommen / (angenommen + endgültig abgelehnt); Wiederholungen getrennt
+      const sum = (f) => data.cells.filter(f).reduce((a, c) => { a[c.status] += c.count; return a; }, { sent: 0, deferred: 0, bounced: 0 });
+      const provs = [...new Set(data.cells.map((c) => c.provider))].map((p) => [p, sum((c) => c.provider === p)])
+        .sort((a, b) => (a[0] === "andere") - (b[0] === "andere") || (b[1].sent + b[1].bounced + b[1].deferred) - (a[1].sent + a[1].bounced + a[1].deferred));
+      const cell = (p, r) => {
+        const x = sum((c) => c.provider === p && c.relay_id === r.id), done = x.sent + x.bounced;
+        if (!done && !x.deferred) return h("td", { class: "r faint", text: "–" });
+        const rate = done ? x.sent / done : 0, on = state.provider === p && state.relay === String(r.id);
+        const bad = x.bounced + x.deferred;
+        return h("td", { class: `r matrix${on ? " on" : ""}${bad ? " clickable" : ""}`, onclick: bad ? () => setFilter(on ? { provider: "", relay: "" } : { provider: p, relay: String(r.id) }) : null },
+          h(bad ? "button" : "span", bad ? { type: "button", class: "open-btn", title: "Fehler dazu anzeigen" } : null,
+            h("b", { class: done && rate < 0.9 ? "crit-text" : done && rate < 0.97 ? "warn-text" : null, text: done ? `${NF1.format(Math.floor(rate * 1000) / 10)} %` : "0 %" })),
+          h("span", { class: "sub", text: `${num(x.sent)} angenommen` }),
+          bad ? h("span", { class: "sub", text: `${num(x.bounced)} abgelehnt, ${num(x.deferred)} verzögert` }) : null);
+      };
+      const matrix = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Annahme je Anbieter" }),
+        h("span", { class: "muted", text: "Anteil angenommener Mails" })),
+      provs.length ? h("div", { class: "table-scroll" }, tableEl(["Anbieter", ...relays.map((r) => ({ t: r.label, cls: "r" }))],
+        provs.map(([p]) => h("tr", null, h("td", { class: "nowrap", text: p }), relays.map((r) => cell(p, r))))))
+        : empty("clock", "Noch keine Ergebnisse", "Sobald die Relays Mails zustellen, erscheinen sie hier."));
+
+      const cats = Object.keys(CATS).map((c) => [c, data.cells.filter((x) => x.category === c && (!state.relay || String(x.relay_id) === state.relay)
+        && (!state.provider || x.provider === state.provider)).reduce((a, x) => a + x.count, 0)]).filter((x) => x[1]).sort((a, b) => b[1] - a[1]);
+      const max = Math.max(1, ...cats.map((c) => c[1]));
+      const reasons = cats.length ? h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Gründe" }), h("span", { class: "muted", text: "Ablehnungen und Verzögerungen" })),
+        h("ul", { class: "rank" }, cats.map(([c, n]) => {
+          const bar = h("div", { class: "bar", "aria-hidden": "true" }, h("i", { class: "seg-rejected" }));
+          bar.firstChild.style.flex = "1";
+          bar.style.width = `${(n / max) * 100}%`;
+          const on = state.category === c;
+          return h("li", { class: `clickable${on ? " on" : ""}`, onclick: () => setFilter({ category: on ? "" : c }) },
+            h("span", { class: "name" }, h("button", { type: "button", class: "open-btn", "aria-pressed": String(on) }, h("span", { text: CATS[c] }), icon("filter", "flt"))),
+            h("span", { class: "total", text: num(n) }), bar);
+        }))) : null;
+
+      const fl = [state.provider, state.relay && label(Number(state.relay)), state.category && CATS[state.category]].filter(Boolean);
+      const rows = data.items.map((it) => h("tr", null,
+        h("td", { class: "nowrap num", title: fmtFull(it.ts), text: fmtWhen(it.ts, true) }),
+        h("td", { class: "nowrap" }, badge(DSTATUS, it.status, true), h("span", { class: "sub", text: CATS[it.category] || "" })),
+        h("td", { class: "wrap" }, it.known ? (it.sender || "(Bounce)") : h("span", { class: "faint", text: "nicht über den Loadbalancer" }),
+          it.sasl_user ? h("span", { class: "sub", text: `Login: ${it.sasl_user}` }) : it.client ? h("span", { class: "sub", text: it.client }) : null),
+        h("td", { class: "wrap" }, it.rcpt_domain || "–", h("span", { class: "sub", text: it.provider })),
+        h("td", { class: "nowrap", text: label(it.relay_id) }),
+        h("td", { class: "reply" }, it.detail ? expandable(it.detail, "err-text") : "–")));
+      const list = h("section", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Fehler" }),
+        fl.length ? h("span", { class: "chips" }, h("span", { class: "muted", text: fl.join(" · ") }),
+          h("button", { type: "button", class: "btn btn-sm btn-ghost", text: "Filter aufheben", onclick: () => setFilter({ provider: "", relay: "", category: "" }) })) : null),
+      h("div", { class: "card-body" }, h("div", { class: "search grow" }, icon("search"), search)),
+      rows.length ? h("div", { class: "table-scroll" }, tableEl(["Zeit", "Ergebnis", "Absender", "Empfängerdomain", "Relay", "Antwort"], rows))
+        : empty("ok", "Keine Fehler", fl.length || state.q ? "Für diesen Filter gibt es keine Einträge." : "In diesem Zeitraum haben die Empfänger alles angenommen."),
+      h("div", { class: "table-foot", text: `Die neuesten ${num(rows.length)} Einträge, aufbewahrt ${num(data.detail_retention_days)} Tage.` }));
+      setKids(content, cards, avoid, matrix, reasons, list);
+      if (focus) search.focus();
+    }
+    load();
+    ctx.every(60000, () => { if (document.activeElement !== search) load(); });
+  };
+
+  // ====================================================================================
   // Ansicht: Protokoll
   // ====================================================================================
   VIEWS.protokoll = (main, params, ctx) => {
@@ -2883,7 +3058,7 @@
 
     const ACT = {
       "gesperrt": "lock", "freigegeben": "unlock", "nicht erreichbar": "warn", "wieder erreichbar": "ok",
-      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "hochgefahren": "ok",
+      "Anmeldung fehlgeschlagen": "warn", "aktiviert": "ok", "deaktiviert": "pause", "fährt hoch": "clock", "Anbieter gemieden": "ban", "Anbieter wieder freigegeben": "ok", "Agent verbunden": "ok", "hochgefahren": "ok",
       "Benachrichtigung verschickt": "mail", "Testmail verschickt": "mail",
     };
     function render() {

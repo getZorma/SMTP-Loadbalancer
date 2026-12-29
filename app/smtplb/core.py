@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
 
-from . import dnsbl, health, history
+from . import agents, dnsbl, health, history
 from .selector import plan, warm_step
 
 log = logging.getLogger("smtplb.core")
@@ -22,6 +22,7 @@ class Core:
         self.health_lock = threading.Lock()  # Schleife und "Jetzt prüfen" nicht doppelt zählen
         self.stop_event = threading.Event()
         self.wake_dnsbl = threading.Event()
+        self._routes = (None, 0.0, {})      # (Anlass, Zeitpunkt, Domains je Anbieter)
 
     # ---------- Auswahl ----------
     def reconcile(self):
@@ -63,7 +64,16 @@ class Core:
                     r["warm"] = 0
                     self.db.x("UPDATE relays SET warm=0 WHERE id=?", (r["id"],))
             history.sync(self.db, now)
-            self.postfix.apply(relays, relay_tls=self.db.get("relay_tls", "may"))
+            self.postfix.apply(relays, relay_tls=self.db.get("relay_tls", "may"), routes=self._provider_routes(relays))
+
+    def _provider_routes(self, relays) -> dict:
+        """agents.routes; neu gelernte Domains höchstens alle 10 Minuten (jede Änderung lädt Postfix neu)"""
+        new = agents.routes(self.db, relays)
+        key, at, doms = self._routes
+        if key != tuple(new) or time.monotonic() - at > 600:
+            doms = {p: d for p, (d, _) in new.items()}
+            self._routes = (tuple(new), time.monotonic(), doms)
+        return {p: (doms[p], rs) for p, (_, rs) in new.items()}
 
     def _still_listed(self, r) -> bool:
         """Würde die Blacklist-Automatik dieses Relay jetzt sperren (gespeicherte Listung)?"""
@@ -249,6 +259,7 @@ class Core:
     def health_loop(self):
         while not self.stop_event.is_set():
             try:
+                agents.update_avoid(self.db)
                 self.check_health()
             except Exception:
                 log.exception("Health-Check fehlgeschlagen")
@@ -277,6 +288,11 @@ class Core:
                 self.db.x("DELETE FROM deliveries WHERE ts < ?", (now - detail,))
                 self.db.x("DELETE FROM queue_meta WHERE ts < ?", (now - 8 * 86400,))
                 self.db.x("DELETE FROM relay_history WHERE end < ?", (now - 400 * 86400,))
+                self.db.x("DELETE FROM relay_results WHERE ts < ?", (now - detail,))
+                self.db.x("DELETE FROM agg_final WHERE hour < ?", (now - keep,))
+                self.db.x("DELETE FROM relay_qid WHERE ts < ?", (now - 8 * 86400,))
+                self.db.x("DELETE FROM provider_domains WHERE ts < ?", (now - 90 * 86400,))
+                self.db.x("DELETE FROM agents WHERE relay_id NOT IN (SELECT id FROM relays)")
                 self.db.x("DELETE FROM audit WHERE ts < ?", (now - 365 * 86400,))
                 self.db.x("DELETE FROM sessions WHERE expires < ?", (now,))
                 self.postfix.rotate_log()

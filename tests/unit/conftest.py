@@ -25,7 +25,8 @@ class StubPostfix:
         self.rotated = 0
         self.start_failed = False
 
-    def apply(self, relays, relay_tls="may"):
+    def apply(self, relays, relay_tls="may", routes=None):
+        self.routes = routes
         self.applied.append([dict(r) for r in relays])
         self.tls.append(relay_tls)
         return True

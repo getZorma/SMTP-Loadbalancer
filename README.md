@@ -301,12 +301,13 @@ sudo chmod 600 data/tls/key.pem
 
 ## Dashboard
 
-Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat acht Bereiche, dazu "Abmelden":
+Aufruf über die Adresse des Reverse-Proxys. Anmeldung mit dem Admin-Benutzernamen (Standard `admin`, änderbar unter Einstellungen, Server) und dem Passwort aus der Installation (ändern mit `./setup.sh passwd` oder im Dashboard unter Einstellungen). Den Benutzernamen gibt das Dashboard erst nach der Anmeldung preis. Eine Sitzung gilt 12 Stunden und verlängert sich bei Benutzung, endet aber spätestens 7 Tage nach der Anmeldung. Die Navigation hat neun Bereiche, dazu "Abmelden":
 
 - **Übersicht**: Zustandsbanner (mit Hinweis und Link zu den Einstellungen, wenn noch kein Relay angelegt ist oder außer dem Server selbst niemand einliefern darf, weil es weder erlaubte Netze noch SMTP-Benutzer gibt), alle Relays mit Zustand (aktiv, standby, gesperrt, nicht erreichbar), Hinweis bei Notbetrieb ("aktiv trotz Sperre", "wird aber weiter benutzt"), Lastanteil (Anteil an den erfolgreichen Übergaben der letzten Stunde bzw. 24 Stunden), Zahl der zurückgestellten Zustellversuche und Bounces, angekündigte Höchstgröße (SIZE), Blacklist-Ergebnis, Ergebnis des letzten SMTP-Tests und letzter Fehler. Hier sperrst du Relays (mit Begründung und optionalem Ablaufdatum) und gibst sie wieder frei. "Jetzt prüfen" startet Erreichbarkeitstest und Blacklist-Abfrage sofort.
 - **Statistik**: Verlauf und Ranglisten für 24 Stunden, 7, 30 oder 90 Tage: Last je Relay, Absenderdomains, Empfängerdomains, einliefernde Clients (IP und Login). Ein Klick auf eine Domain öffnet ein Fenster mit den einzelnen E-Mail-Adressen dieser Domain (höchstens die 500 häufigsten); dort lässt sich die Domain auch ausblenden (siehe [NetworkBox Domains](#networkbox-domains)). Auf ein Relay einschränkbar (die Clients-Liste gibt es nur gesamt).
 - **Relay-Historie**: wann welches Relay aktiv, gesperrt, nicht erreichbar oder gelistet war, und wer davor auffällig verschickt hat (siehe [Relay-Historie und Verursacher](#relay-historie-und-verursacher)).
 - **Zustellungen**: einzelne Zustellversuche mit Status, Relay, Domains, Client und Antwort des Relays. Filter nach Status und Relay. Die Suche findet Teile von Domains, Client-IP, Login, Queue-ID und Antworttext, auch bei abgelehnten Einlieferungen: Wer eine fehlende Mail sucht, findet sie hier auch dann, wenn sie nicht angenommen wurde. Ohne Suche fehlen die Ablehnungen in der Liste, damit viele davon die Zustellungen nicht verdrängen.
+- **Endzustellung**: ob Gmail, Microsoft und andere die Mails wirklich annehmen, und die Warteschlange auf jedem Relay (siehe [Agent auf den Relays](#agent-auf-den-relays)).
 - **Abgelehnt**: Einlieferungen, die der Loadbalancer nicht angenommen hat, mit Grund (siehe [Abgelehnte Einlieferungen](#abgelehnte-einlieferungen)).
 - **Warteschlange**: aktuelle Mails in der Postfix-Warteschlange (Domains, Grund der Verzögerung). "Jetzt zustellen" stößt einen Zustellversuch für alle sofort an.
 - **Einstellungen**: sechs Tabs. "Server" (Hostname, erlaubte Netze, maximale Mailgröße, IP-Protokolle, vertraute Proxys, Admin-Benutzername; die Ports und die Dashboard-Adresse aus `.env` nur zur Ansicht), "Relays", "Verteilung & Prüfungen", "NetworkBox Domains", "SMTP-Benutzer" und "Admin-Passwort" (siehe [Einstellungen im Dashboard](#einstellungen-im-dashboard)).
@@ -323,6 +324,29 @@ Zeitleiste je Relay für 7, 30 oder 90 Tage und eine Liste aller Blacklist-Eintr
 ### Schonendes Hochfahren
 
 Ein wieder freigegebenes Relay bekommt, sobald es aktiv wird, erst 10 %, dann 25, 50 und 75 % der Last eines normalen Relays. Nach der eingestellten Zeit (Einstellungen, "Schonend hochfahren", Standard 3 Tage, 0 = aus) läuft es voll mit. Solange es sich schont, wird es bei einem Wechsel nur gewählt, wenn kein anderes Relay in Reserve ist. Ist es das einzige aktive Relay, trägt es trotzdem die ganze Last.
+
+### Agent auf den Relays
+
+Der Loadbalancer sieht nur, ob ein Relay eine Mail angenommen hat. Was danach passiert, meldet ein kleiner Dienst auf dem Relay (`smtplb-agent`, eine Python-Datei ohne weitere Pakete):
+
+- Länge und Alter der lokalen Warteschlange,
+- jedes Zustellergebnis aus dem Postfix-Log: angenommen, verzögert oder abgelehnt, mit der Antwort des Empfängerservers.
+
+Über die Queue-ID, die das Relay bei der Annahme nennt ("queued as ..."), ordnet der Loadbalancer jedes Ergebnis Absender und Login zu. Das klappt auch, wenn auf dem Relay ein Inhaltsfilter (z. B. Amavis) auf `127.0.0.1` dazwischen sitzt.
+
+**Einrichten:** Einstellungen, Relays, "Agent einrichten", Adresse des Dashboards prüfen, "Befehl erzeugen" und den Befehl auf dem Relay ausführen. Er enthält einen Code, der einmal und eine Stunde lang gilt; den eigentlichen Schlüssel holt sich der Agent selbst. Voraussetzungen: Postfix, systemd, Python 3.7 oder neuer, `curl`, und das Relay muss das Dashboard per HTTPS erreichen. Hört das Dashboard nur auf `127.0.0.1`, geht das über den Reverse-Proxy; beschränkt der den Zugriff, müssen die Relays `/agent/` und `/api/agent/` erreichen.
+
+```bash
+journalctl -u smtplb-agent                                                              # Log
+curl -fsSL https://DASHBOARD/agent/install.sh | sudo bash -s -- https://DASHBOARD       # aktualisieren (ohne Code)
+curl -fsSL https://DASHBOARD/agent/install.sh | sudo bash -s -- --uninstall             # entfernen
+```
+
+**Sicherheit:** Der Agent verbindet sich nur nach außen, öffnet keinen Port, nimmt keine Befehle entgegen und aktualisiert sich nicht selbst. Er läuft als eigener Benutzer; nur wenn das Mail-Log ausschließlich für root lesbar ist, läuft er als root ohne Schreibrechte. Von Empfängern überträgt er nur die Domain. Der Schlüssel erlaubt nur Meldungen für dieses eine Relay, keinen Zugriff auf das Dashboard. Er meldet ab dem Zeitpunkt der Einrichtung; war er länger als sechs Stunden gestoppt, überspringt er ältere Zeilen.
+
+**Anbieter-Ausweichen:** Lehnt ein bekannter Anbieter (Google, Microsoft, GMX/WEB.DE, Telekom und andere) innerhalb einer Stunde mindestens 10 Mails und 30 % der Zustellversuche eines Relays wegen Ruf der IP oder Menge ab, gehen Mails an diesen Anbieter sechs Stunden lang über andere Relays, notfalls über ein Relay aus der Reserve. Danach wird es wieder versucht. Alle anderen Mails laufen unverändert. Welche Domains zu einem Anbieter gehören, lernt der Dienst aus den Meldungen. Abschalten: Einstellungen, "Anbieter-Ausweichen".
+
+Ergebnisse von Mails, die nicht über den Loadbalancer kamen (auch Bounces, die das Relay selbst verschickt), zählen mit und sind entsprechend gekennzeichnet. Einzelne Ergebnisse bleiben so lange wie einzelne Zustellungen, Summen so lange wie die Statistik.
 
 ### NetworkBox Domains
 
@@ -545,7 +569,7 @@ Wieder hineinkommen:
 ## Grenzen
 
 - Der Loadbalancer ist ein Single Point of Failure. Fällt der Server aus, kommt keine Mail mehr durch. Die Relays selbst sind redundant, der Loadbalancer ist es nicht. Sorge für Überwachung und ein Backup.
-- Die Statistik zählt Übergaben an die Relays. Die endgültige Zustellung oder Ablehnung beim Empfängerserver passiert auf den Relays und ist hier nicht sichtbar. "Zugestellt" heißt: das Relay hat die Mail angenommen.
+- Die Statistik zählt Übergaben an die Relays. Die endgültige Zustellung oder Ablehnung beim Empfängerserver passiert auf den Relays; sichtbar ist sie nur unter "Endzustellung" und nur mit dem Agenten auf dem Relay. "Zugestellt" heißt: das Relay hat die Mail angenommen.
 - Blacklist-Prüfung gilt nur für IPv4-Adressen der Relays.
 - Postfix merkt sich das Ergebnis der letzten Transport-Abfrage. Gehen viele Mails nacheinander an dieselbe einzelne Empfängeradresse (z. B. ein Massenlauf an ein Postfach), laufen sie alle über dasselbe Relay. Gemischter Verkehr an verschiedene Adressen verteilt sich normal.
 - Höchstgröße: Kündigt ein Relay beim EHLO ein Limit an (`SIZE`), übernimmt der Loadbalancer das kleinste Limit aller benutzbaren (nicht gesperrten oder gerade aktiven) Relays als `message_size_limit`, höchstens aber die eingestellte maximale Mailgröße (Dashboard, Einstellungen, Server). Eine zu große Mail wird so schon bei der Einlieferung abgelehnt (`552`), statt später auf einem Teil der Relays zu bouncen. Relays ohne Angabe (oder `SIZE 0`) zählen nicht. Das angekündigte Limit steht in der Übersicht beim Relay und unter Einstellungen.

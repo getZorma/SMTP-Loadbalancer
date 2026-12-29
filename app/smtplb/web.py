@@ -11,10 +11,10 @@ import threading
 import time
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth, dnsbl, dovecot, history, notify, settings
+from . import __version__, agents, auth, dnsbl, dovecot, history, notify, settings
 from .logparse import CLIENT_BUCKETS, DOMAIN_RE, REASONS, SERVICES
 from .config import parse_ip, valid_host
 from .core import label
@@ -24,6 +24,7 @@ from .selector import notice_of, state_of, target_count, warm_step
 log = logging.getLogger("smtplb.web")
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
+AGENT = os.path.join(os.path.dirname(__file__), "agent")
 COOKIE = "smtplb_session"
 RANGES = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
 ADDRESS_ROWS = 500     # höchstens so viele Adressen je Domain in der Detailansicht
@@ -31,7 +32,7 @@ MAX_BLOCK_SECONDS = 10 * 366 * 86400
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._@+-]{0,63}$")
 INT_SETTINGS = {
     "active_percent": (1, 100), "health_interval": (10, 3600), "dnsbl_enabled": (0, 1),
-    "dnsbl_auto_block": (0, 1), "dnsbl_interval_min": (5, 1440), "dnsbl_threshold": (1, 20),
+    "dnsbl_auto_block": (0, 1), "provider_avoid": (0, 1), "dnsbl_interval_min": (5, 1440), "dnsbl_threshold": (1, 20),
     "warmup_days": (0, 30), "retention_days": (1, 3650), "detail_retention_days": (1, 365),
 }
 CHOICE_SETTINGS = {"relay_tls": tuple(TLS_LEVELS)}
@@ -261,6 +262,10 @@ def create_app(cfg, db, core) -> FastAPI:
         now = int(time.time())
         relays = db.relays()
         warm_days = db.get_int("warmup_days", 3)
+        agent = agents.info(db, now)
+        avoid = {}
+        for a in db.q("SELECT * FROM provider_avoid ORDER BY provider"):
+            avoid.setdefault(a["relay_id"], []).append({k: a[k] for k in ("provider", "since", "until", "detail")})
         counts = {}
         for win, key in ((3600, "h1"), (86400, "h24")):
             # INDEXED BY: der Planer wählt sonst einen Scan über deliveries_relay (Sekunden bei
@@ -291,6 +296,7 @@ def create_app(cfg, db, core) -> FastAPI:
                 "share_h1": (c.get("h1", {}).get("sent", 0) / total["h1"]) if total["h1"] else 0,
                 "share_h24": (c.get("h24", {}).get("sent", 0) / total["h24"]) if total["h24"] else 0,
                 "last_error": dict(last_err) if last_err else None,
+                "agent": agent.get(r["id"]), "avoid": avoid.get(r["id"], []),
                 # schonendes Hochfahren: Prozent der normalen Last, None = nicht im Hochfahren
                 "warmup": {"percent": warm_step(r, warm_days, now)[0], "next": warm_step(r, warm_days, now)[1],
                            "full": r["warm"] + warm_days * 86400 if r["warm"] > 0 else None}
@@ -388,6 +394,95 @@ def create_app(cfg, db, core) -> FastAPI:
         db.x("DELETE FROM relays WHERE id=?", (relay_id,))
         db.audit(who, "Relay gelöscht", label(r))
         core.reconcile()
+        return {"ok": True}
+
+    # ---------- Agent auf dem Relay ----------
+    @app.post("/api/relays/{relay_id}/agent")
+    def agent_code(relay_id: int, who: str = Depends(user)):
+        r = relay_or_404(relay_id)
+        db.audit(who, "Agent-Einrichtung gestartet", label(r))
+        return {"code": agents.new_code(db, relay_id), "valid_seconds": agents.CODE_TTL}
+
+    @app.delete("/api/relays/{relay_id}/agent")
+    def agent_remove(relay_id: int, who: str = Depends(user)):
+        r = relay_or_404(relay_id)
+        db.x("DELETE FROM agents WHERE relay_id=?", (relay_id,))
+        db.audit(who, "Agent getrennt", label(r))
+        return {"ok": True}
+
+    @app.get("/agent/{name}")
+    def agent_file(name: str):
+        """Installationsskript und Agent (ohne Anmeldung, enthalten nichts Geheimes)"""
+        if name not in ("install.sh", "agent.py"):
+            raise HTTPException(404, "Nicht gefunden")
+        with open(os.path.join(AGENT, name), encoding="utf-8") as f:
+            return PlainTextResponse(f.read(), headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/agent/pair")
+    def agent_pair(request: Request, body: dict = Body(...)):
+        ip = client_ip(request)
+        if not auth.begin_attempt("agent " + ip):
+            raise HTTPException(429, "Zu viele Fehlversuche. Bitte in 10 Minuten erneut versuchen.")
+        got = agents.pair(db, str(body.get("code", "")))
+        if not got:
+            raise HTTPException(403, "Einrichtungscode ungültig oder abgelaufen")
+        auth.clear_fails("agent " + ip)
+        name = label(relay_or_404(got[0]))
+        db.audit("system", "Agent verbunden", f"{name} ({ip})")
+        return {"token": got[1], "relay": name}
+
+    @app.post("/api/agent/report")
+    def agent_report(request: Request, body: dict = Body(...)):
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        rid = agents.relay_of(db, token.strip()) if scheme.lower() == "bearer" else None
+        if rid is None:
+            raise HTTPException(401, "Schlüssel ungültig")
+        try:
+            agents.report(db, rid, body)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True}
+
+    @app.get("/api/final")
+    def final(range: str = "24h", relay: int | None = None, provider: str = "", category: str = "", q: str = "",
+              limit: int = 200, who: str = Depends(user)):
+        """Endgültige Ergebnisse von den Relays: je Anbieter und Relay, dazu die einzelnen Fehler."""
+        check_relay_param(relay)
+        if range not in RANGES:
+            raise HTTPException(400, "Zeitraum ungültig")
+        if len(q) > 200 or len(provider) > 50 or category and category not in agents.CATEGORIES:
+            raise HTTPException(400, "Filter ungültig")
+        since = buckets(RANGES[range])[0][0]
+        cells = [dict(r) for r in db.q(
+            "SELECT relay_id, provider, status, category, SUM(count) count FROM agg_final WHERE hour>=? "
+            "GROUP BY relay_id, provider, status, category", (since,))]
+        where, args = ["r.ts>=?", "r.status!='sent'"], [since]
+        for col, v in (("relay_id", relay), ("provider", provider), ("category", category)):
+            if v not in (None, ""):
+                where.append(f"r.{col}=?")
+                args.append(v)
+        if q.strip():
+            cols = ("sender", "rcpt_domain", "detail", "client", "sasl_user", "rqid", "mx")
+            where.append("(" + " OR ".join(f"LOWER(r.{c}) LIKE ? ESCAPE '\\'" for c in cols) + ")")
+            args += [like_pattern(q)] * len(cols)
+        rows = db.q(f"SELECT r.* FROM relay_results r WHERE {' AND '.join(where)} ORDER BY r.ts DESC, r.id DESC LIMIT ?",
+                    [*args, min(max(limit, 1), 1000)])
+        now = int(time.time())
+        return {"range": range, "since": since, "cells": cells, "items": [dict(r) for r in rows],
+                "agents": agents.info(db, now), "version": agents.current_version(),
+                "relays": [{"id": r["id"], "label": label(r)} for r in db.relays()],
+                "avoid": [dict(a) for a in db.q("SELECT * FROM provider_avoid ORDER BY provider, relay_id")],
+                "detail_retention_days": db.get_int("detail_retention_days", 14)}
+
+    @app.delete("/api/avoid")
+    def avoid_clear(relay: int, provider: str, who: str = Depends(user)):
+        check_relay_param(relay)
+        r = relay_or_404(relay)
+        if db.x("DELETE FROM provider_avoid WHERE relay_id=? AND provider=?", (relay, provider)).rowcount:
+            # die bisherigen Ablehnungen sollen nicht sofort wieder dazu führen
+            db.set(f"avoid_from:{relay}:{provider}", int(time.time()))
+            db.audit(who, "Anbieter wieder freigegeben", f"{label(r)}: {provider}")
+            core.reconcile()
         return {"ok": True}
 
     @app.post("/api/relays/{relay_id}/block")
